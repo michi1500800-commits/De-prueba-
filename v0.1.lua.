@@ -57,6 +57,9 @@ local Config = {
     -- duran menos y se ignoran, tanto al aprender como al activar.
     -- Se ajusta en la interfaz (Survivors > Chance).
     OneShotMinLength = 0.8,
+    -- duracion maxima (s): las habilidades MAS LARGAS que el One Shot (medidas:
+    -- 1.42 s y 1.77 s) se ignoran. El One Shot medido dura 0.83 s y 1.00 s.
+    OneShotMaxLength = 1.1,
     -- segundos tras pulsar el boton One Shot en los que se aprende
     LearnArmTime = 3,
 
@@ -430,9 +433,12 @@ local function isOneShotTrack(track)
         return false
     end
 
-    -- Coin Flip y Hat Fix duran poco: no son el One Shot, ni siquiera si su
-    -- ID quedo guardado por error
-    if track.Length > 0 and track.Length < Config.OneShotMinLength then
+    -- el One Shot dura entre un minimo y un maximo: lo que se salga de ese
+    -- rango (Coin Flip, Hat Fix...) no es el One Shot, ni siquiera si su ID
+    -- quedo guardado por error
+    if track.Length > 0
+        and (track.Length < Config.OneShotMinLength
+            or track.Length > Config.OneShotMaxLength) then
         return false
     end
 
@@ -568,9 +574,11 @@ local function tryLearn(track)
         return
     end
 
-    -- sin largo conocido no se aprende, y las animaciones cortas
-    -- (Coin Flip, Hat Fix) nunca se aprenden
-    if track.Length <= 0 or track.Length < Config.OneShotMinLength then
+    -- sin largo conocido no se aprende, y lo que dura menos o mas que un
+    -- One Shot (Coin Flip, Hat Fix...) nunca se aprende
+    if track.Length <= 0
+        or track.Length < Config.OneShotMinLength
+        or track.Length > Config.OneShotMaxLength then
         return
     end
 
@@ -690,8 +698,35 @@ function OneShotTools.clear()
 end
 --
 
+-- auto-reparacion: si un ID guardado como One Shot suena con un largo que no
+-- encaja (otra habilidad aprendida por error), se borra solo. Asi quien ya
+-- tenga datos malos guardados se arregla sin tocar nada.
+function OneShotTools.heal(track)
+    local animation = track.Animation
+    local id = animation and animation.AnimationId
+
+    if not id or not LearnedOneShot[id] or OneShotTools.Defaults[id] then
+        return
+    end
+
+    local length = track.Length
+
+    if length > 0
+        and (length < Config.OneShotMinLength or length > Config.OneShotMaxLength) then
+        LearnedOneShot[id] = nil
+        Config.OneShotAnimationIds[id] = nil
+        saveLearned()
+
+        print("[Chance] One Shot guardado por error borrado: " .. id
+            .. string.format(" (%.2f s)", length))
+    end
+end
+--
+
 -- decide con el largo ya conocido
 local function handleTrack(track)
+    pcall(OneShotTools.heal, track)
+
     if Config.LearnEnabled and isChance(LocalPlayer.Character) then
         pcall(tryLearn, track)
     end
@@ -3334,6 +3369,19 @@ MainGroup:AddSlider("OneShotMinLength", {
 
     Callback = function(Value)
         Config.OneShotMinLength = Value
+    end,
+})
+
+MainGroup:AddSlider("OneShotMaxLength", {
+    Text = "Duracion maxima del One Shot (s)",
+    Tooltip = "Las animaciones mas largas (Hat Fix, Coin Flip) se ignoran. Usa 'Medir animaciones' para ver cuanto dura cada una.",
+    Default = Config.OneShotMaxLength,
+    Min = 0.5,
+    Max = 3,
+    Rounding = 2,
+
+    Callback = function(Value)
+        Config.OneShotMaxLength = Value
     end,
 })
 
