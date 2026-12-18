@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Auto Block v2 (hitbox + rango)
+-- NIGHTFALL HUB | Auto Block v3 (hitbox + rango + estado + cooldown)
 -- Bloquea al instante cuando:
 --   A) el killer esta dentro del rango y sale un poco de hitbox
 --   B) la hitbox (ahora o ya crecida) llega al rango, este donde este el killer
@@ -66,6 +66,12 @@ local Main = Tab:AddLeftGroupbox("Auto Block")
 
 local function notify(text)
     Library:Notify({Title = "NIGHTFALL HUB", Description = tostring(text), Time = 4})
+end
+
+local function dbg(...)
+    if Config.Debug then
+        print("[NIGHTFALL AB]", ...)
+    end
 end
 
 local ok, err = pcall(function()
@@ -237,9 +243,107 @@ local ok, err = pcall(function()
         end)
     end
 
+    --==================================================
+    -- ESTADO Y COOLDOWN
+    --==================================================
+
+    local cooldownLabels, cooldownFor = {}, nil
+    local lastBuild = 0
+    local lastCooldownValue, lastCooldownChange = nil, 0
+
+    -- guarda los textos que estan junto al boton Block (ahi sale el numero del cooldown)
+    local function buildCooldownLabels(button)
+        cooldownLabels = {}
+        cooldownFor = button
+        lastBuild = os.clock()
+
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not playerGui then return end
+
+        local size = math.max(button.AbsoluteSize.X, button.AbsoluteSize.Y)
+        local limit = math.clamp(size * 0.8, 50, 110)
+        local center = button.AbsolutePosition + button.AbsoluteSize / 2
+
+        for _, d in ipairs(playerGui:GetDescendants()) do
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and d ~= button then
+                local textCenter = d.AbsolutePosition + d.AbsoluteSize / 2
+                if (textCenter - center).Magnitude <= limit
+                    and string.lower(d.Text) ~= "block" then
+                    cooldownLabels[#cooldownLabels + 1] = d
+                end
+            end
+        end
+
+        dbg("textos junto al Block:", #cooldownLabels)
+    end
+
+    -- true + segundos restantes si el Block esta en cooldown
+    local function blockOnCooldown(button)
+        local now = os.clock()
+
+        if cooldownFor ~= button or (#cooldownLabels == 0 and now - lastBuild > 3) then
+            buildCooldownLabels(button)
+        end
+
+        local value = nil
+        for _, label in ipairs(cooldownLabels) do
+            if label.Parent and label.Visible and label.TextTransparency < 1 then
+                local n = tonumber((string.gsub(label.Text, "[^%d%.]", "")))
+                if n and n > 0 then
+                    value = n
+                    break
+                end
+            end
+        end
+
+        if not value then
+            lastCooldownValue = nil
+            return false
+        end
+
+        if value ~= lastCooldownValue then
+            lastCooldownValue = value
+            lastCooldownChange = now
+        end
+
+        -- un numero que no baja en 3 s no es un cooldown
+        if now - lastCooldownChange > 3 then
+            return false
+        end
+
+        return true, value
+    end
+
+    -- puedes actuar: vivo y sin stun
+    local function canAct()
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+        if not humanoid or humanoid.Health <= 0 then
+            return false, "estas muerto"
+        end
+
+        for _, name in ipairs({"Stunned", "Stun", "IsStunned"}) do
+            if character:GetAttribute(name) == true or humanoid:GetAttribute(name) == true then
+                return false, "estas stuneado"
+            end
+        end
+
+        return true
+    end
+
     local function pressBlock(reason)
         local now = os.clock()
-        if now - lastPress < Config.Guard then return end
+        if now - lastPress < Config.Guard then
+            dbg("ignorado (ya se bloqueo hace un momento):", reason)
+            return
+        end
+
+        local alive, why = canAct()
+        if not alive then
+            dbg("no bloquea:", why)
+            return
+        end
 
         if not blockButton or not blockButton.Parent then
             blockButton = findBlockButton()
@@ -253,12 +357,16 @@ local ok, err = pcall(function()
             return
         end
 
+        local cooling, left = blockOnCooldown(blockButton)
+        if cooling then
+            dbg("no bloquea: Block en cooldown (" .. tostring(left) .. " s)")
+            return
+        end
+
         lastPress = now
         local button = blockButton
 
-        if Config.Debug then
-            print("[BLOCK]", reason)
-        end
+        dbg("BLOCK ->", reason)
 
         task.spawn(function()
             pcall(pressButton, button)
@@ -315,6 +423,8 @@ local ok, err = pcall(function()
             local lastSize, lastTime = part.Size, started
             local growth = Vector3.new(0, 0, 0)
             local blocked = false
+            local confirm = 0
+            local lastReason = "sin killer"
 
             -- se revisa YA (sin esperar un frame) y luego cada Heartbeat
             while not blocked and part.Parent and State.Enabled
@@ -347,7 +457,8 @@ local ok, err = pcall(function()
                         blocked = true
                         pressBlock("hitbox toca el rango | " .. killer.Name)
 
-                    -- C) la hitbox va a llegar al rango (tamano esperado)
+                    -- C) la hitbox va a llegar al rango (tamano esperado);
+                    -- aqui se pide confirmarlo 2 frames seguidos para no gastar el Block en fintas
                     else
                         local look = math.clamp(getPing() + 0.1, 0.05, 0.4)
                         local expected = size + growth * look
@@ -362,8 +473,16 @@ local ok, err = pcall(function()
                         end
 
                         if boxReachesRange(part.CFrame, expected, root, margin) then
-                            blocked = true
-                            pressBlock("hitbox llegara al rango | " .. killer.Name)
+                            confirm += 1
+                            lastReason = "llegaria al rango pero no se confirmo (finta?)"
+
+                            if confirm >= 2 then
+                                blocked = true
+                                pressBlock("hitbox llegara al rango | " .. killer.Name)
+                            end
+                        else
+                            confirm = 0
+                            lastReason = "la hitbox no llega al rango"
                         end
                     end
                 end
@@ -371,6 +490,10 @@ local ok, err = pcall(function()
                 if not blocked then
                     RunService.Heartbeat:Wait()
                 end
+            end
+
+            if not blocked then
+                dbg("hitbox descartada:", lastReason)
             end
         end)
     end
@@ -396,6 +519,9 @@ local ok, err = pcall(function()
 
         if value then
             blockButton = findBlockButton()
+            if blockButton then
+                buildCooldownLabels(blockButton)
+            end
             hitboxConn = Workspace.DescendantAdded:Connect(function(inst)
                 pcall(onDescendant, inst)
             end)
@@ -486,6 +612,15 @@ local ok, err = pcall(function()
         Callback = function(Value)
             State.ESP = Value
             buildESP()
+        end,
+    })
+
+    Main:AddToggle("Debug", {
+        Text = "Debug",
+        Tooltip = "Prints why it blocked or didn't block to the console.",
+        Default = Config.Debug,
+        Callback = function(Value)
+            Config.Debug = Value
         end,
     })
 
