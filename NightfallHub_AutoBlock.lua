@@ -136,6 +136,8 @@ local guestOk, guestErr = pcall(function()
     local DataFolder = "MiniBlock"
     local DataFile = DataFolder .. "/Data.json"
     local Learned, HitTimes = {}, {}
+    local HitboxMax = {}       -- [killer|nombre de hitbox] = {x, y, z} (tamano final aprendido)
+    local hitboxKillers = {}   -- killers cuyo M1 ya sabemos detectar por hitbox
 
     local saveQueued = false
 
@@ -151,7 +153,7 @@ local guestOk, guestErr = pcall(function()
                 if makefolder and isfolder and not isfolder(DataFolder) then
                     makefolder(DataFolder)
                 end
-                writefile(DataFile, HttpService:JSONEncode({M1 = Learned, Hit = HitTimes}))
+                writefile(DataFile, HttpService:JSONEncode({M1 = Learned, Hit = HitTimes, Box = HitboxMax}))
             end)
         end)
     end
@@ -165,6 +167,13 @@ local guestOk, guestErr = pcall(function()
             end
             for id, seconds in pairs(data.Hit or {}) do
                 HitTimes[id] = seconds
+            end
+            for key, size in pairs(data.Box or {}) do
+                if type(size) == "table" and #size == 3 then
+                    HitboxMax[key] = size
+                    local name = string.match(key, "^(.-)|")
+                    if name then hitboxKillers[name] = true end
+                end
             end
         end
     end)
@@ -668,6 +677,13 @@ local guestOk, guestErr = pcall(function()
     end
 
     local function evaluateAttack(killerRoot, track, st, root, now)
+        -- si ya conocemos la hitbox del M1 de este killer, solo ella decide:
+        -- la animacion sola es facil de bait (finta que cancela antes de pegar)
+        if hitboxKillers[normalize(st.killer.Name)] then
+            st.handled = true
+            return
+        end
+
         if now - st.started <= Settings.DetectWindow then
             if Settings.PreciseTiming then
                 scheduleTimed(killerRoot, track, st)
@@ -850,15 +866,15 @@ local guestOk, guestErr = pcall(function()
 
     --==================================================
     -- DETECCION POR HITBOX (siempre activa, sin opcion en la UI)
-    -- En cuanto aparece la hitbox de un killer cerca de ti bloquea al instante,
-    -- sin esperar a que termine de crecer. Si nace lejos y crece hacia ti,
-    -- sigue vigilandola un momento y bloquea cuando te alcanza.
+    -- Bloquea en cuanto aparece la hitbox de un killer, sin esperar a que termine
+    -- de crecer, pero SOLO si la prediccion dice que te va a pegar de verdad
+    -- (tamano final esperado, tu posicion y tu movimiento). Si no te alcanza lo
+    -- descarta, y si crece hacia ti sigue vigilandola un momento.
     --==================================================
 
     local hitboxConn = nil
     local hitboxSeen = setmetatable({}, {__mode = "k"})
     local HITBOX_WATCH = 0.45   -- segundos que se vigila una hitbox que aun no te alcanza
-    local HITBOX_TOUCH = 3      -- margen (studs) para contar que la hitbox te alcanza
 
     -- killer dueno de la hitbox: por antepasado, o el killer mas cercano a ella
     local function hitboxOwner(part)
@@ -895,18 +911,6 @@ local guestOk, guestErr = pcall(function()
         return best, bestRoot
     end
 
-    -- distancia desde tu cuerpo hasta el punto mas cercano de la hitbox
-    local function hitboxDistance(part, root)
-        local localPoint = part.CFrame:PointToObjectSpace(root.Position)
-        local half = part.Size / 2
-        local clamped = Vector3.new(
-            math.clamp(localPoint.X, -half.X, half.X),
-            math.clamp(localPoint.Y, -half.Y, half.Y),
-            math.clamp(localPoint.Z, -half.Z, half.Z)
-        )
-        return (localPoint - clamped).Magnitude
-    end
-
     -- en modo M1 Only solo cuenta si ese killer esta haciendo un M1 conocido
     local function killerDoingM1(killer)
         for track, st in pairs(trackState) do
@@ -917,49 +921,147 @@ local guestOk, guestErr = pcall(function()
         return false
     end
 
+    -- Prediccion: la hitbox (con el tamano que va a tener) te alcanza si tu cuerpo,
+    -- ahora o en el instante del impacto (por tu velocidad y ping), cae dentro de ella.
+    -- Asi un golpe que pasa de largo o una finta lejana no gastan el Block.
+    local function hitboxWillHit(part, root, size)
+        local velocity = root.AssemblyLinearVelocity
+        local flat = Vector3.new(velocity.X, 0, velocity.Z)
+        local ping = getPing()
+        local look = math.clamp(ping + 0.1, 0.05, 0.4)
+        local margin = 1.5      -- el ancho de tu cuerpo
+
+        if Settings.LagComp then
+            margin = margin + math.min(flat.Magnitude * ping, 3)
+        end
+
+        local half = size / 2
+        local cf = part.CFrame
+
+        local function inside(position)
+            local p = cf:PointToObjectSpace(position)
+            return math.abs(p.X) <= half.X + margin
+                and math.abs(p.Y) <= half.Y + 3
+                and math.abs(p.Z) <= half.Z + margin
+        end
+
+        if inside(root.Position) then
+            return true, "dentro"
+        end
+
+        if inside(root.Position + flat * look) then
+            return true, "te metes"
+        end
+
+        return false, "no te alcanza"
+    end
+
     local function watchHitbox(part)
         if hitboxSeen[part] then return end
         hitboxSeen[part] = true
 
         task.spawn(function()
             local started = os.clock()
-            local first = true
+            local lastSize, lastTime = part.Size, started
+            local growth = Vector3.new(0, 0, 0)
+            local maxSize = part.Size
+            local blocked, isM1, key, lastReason = false, false, nil, "sin killer"
 
-            while Settings.BlockEnabled and part.Parent and os.clock() - started <= HITBOX_WATCH do
-                local root = getMyRoot()
+            while part.Parent and os.clock() - started <= HITBOX_WATCH do
+                local now = os.clock()
+                local size = part.Size
+                local dt = now - lastTime
+
+                -- cuanto esta creciendo la hitbox (por segundo, nunca negativo)
+                if dt > 0.004 then
+                    local rate = (size - lastSize) / dt
+                    growth = Vector3.new(math.max(rate.X, 0), math.max(rate.Y, 0), math.max(rate.Z, 0))
+                    lastSize, lastTime = size, now
+                end
+
+                maxSize = Vector3.new(
+                    math.max(maxSize.X, size.X), math.max(maxSize.Y, size.Y), math.max(maxSize.Z, size.Z)
+                )
+
                 local killer, killerRoot = hitboxOwner(part)
 
-                if root and killer and killerRoot then
-                    local fast = true -- una hitbox ya es el golpe: no se espera a que te mire
-                    local ok, reason = checkAttack(killerRoot, root, fast)
+                if killer and killerRoot then
+                    local name = normalize(killer.Name)
+                    local m1 = killerDoingM1(killer)
 
-                    if ok and Settings.StrictM1 and not killerDoingM1(killer) then
-                        ok, reason = false, "no es un M1 conocido"
+                    key = name .. "|" .. part.Name
+
+                    if m1 then
+                        isM1 = true
+                        hitboxKillers[name] = true
                     end
 
-                    if ok then
-                        -- al nacer: bloquea ya; despues: solo cuando la hitbox te alcanza
-                        local touching = first or hitboxDistance(part, root) <= HITBOX_TOUCH
+                    local root = getMyRoot()
 
-                        if touching then
-                            if Settings.Debug then
-                                print(string.format(
-                                    "[BLOCK] hitbox: %s | %s | a %.3f s | dist %.1f",
-                                    killer.Name, part.Name, os.clock() - started,
-                                    (killerRoot.Position - root.Position).Magnitude
-                                ))
+                    if root and not blocked and Settings.BlockEnabled then
+                        -- una hitbox ya es el golpe: no se espera a que el killer te mire
+                        local ok, reason = checkAttack(killerRoot, root, true)
+
+                        if ok and Settings.StrictM1 and not m1 then
+                            ok, reason = false, "no es un M1 conocido"
+                        end
+
+                        if ok then
+                            -- tamano esperado: el actual + lo que va a crecer, o el final ya aprendido
+                            local look = math.clamp(getPing() + 0.1, 0.05, 0.4)
+                            local expected = size + growth * look
+                            local learned = HitboxMax[key]
+
+                            if learned then
+                                expected = Vector3.new(
+                                    math.max(expected.X, learned[1]),
+                                    math.max(expected.Y, learned[2]),
+                                    math.max(expected.Z, learned[3])
+                                )
                             end
 
-                            pressBlock(0)
-                            return
+                            ok, reason = hitboxWillHit(part, root, expected)
+
+                            if ok then
+                                if Settings.Debug then
+                                    print(string.format(
+                                        "[BLOCK] hitbox: %s | %s | %s | a %.3f s | dist %.1f",
+                                        killer.Name, part.Name, reason, now - started,
+                                        (killerRoot.Position - root.Position).Magnitude
+                                    ))
+                                end
+
+                                blocked = true
+                                pressBlock(0)
+                            end
                         end
-                    elseif first and Settings.Debug then
-                        print("[BLOCK] hitbox descartada:", reason)
+
+                        lastReason = reason
                     end
                 end
 
-                first = false
                 RunService.Heartbeat:Wait()
+            end
+
+            if not blocked and Settings.Debug and Settings.BlockEnabled then
+                print("[BLOCK] hitbox descartada (bait?):", lastReason)
+            end
+
+            -- aprende el tamano final de la hitbox de este M1 para predecir mejor la proxima
+            if key and isM1 then
+                local old = HitboxMax[key]
+                local x = math.floor(maxSize.X * 10 + 0.5) / 10
+                local y = math.floor(maxSize.Y * 10 + 0.5) / 10
+                local z = math.floor(maxSize.Z * 10 + 0.5) / 10
+
+                if not old or x > old[1] or y > old[2] or z > old[3] then
+                    HitboxMax[key] = {
+                        math.max(x, old and old[1] or 0),
+                        math.max(y, old and old[2] or 0),
+                        math.max(z, old and old[3] or 0),
+                    }
+                    saveData()
+                end
             end
         end)
     end
