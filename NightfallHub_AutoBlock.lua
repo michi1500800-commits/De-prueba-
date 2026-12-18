@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Auto Block v3 (hitbox + rango + estado + cooldown)
+-- NIGHTFALL HUB | Auto Block v3.1 (hitbox + rango + estado + cooldown)
 -- Bloquea al instante cuando:
 --   A) el killer esta dentro del rango y sale un poco de hitbox
 --   B) la hitbox (ahora o ya crecida) llega al rango, este donde este el killer
@@ -249,7 +249,7 @@ local ok, err = pcall(function()
 
     local cooldownLabels, cooldownFor = {}, nil
     local lastBuild = 0
-    local lastCooldownValue, lastCooldownChange = nil, 0
+    local labelState, ignoredLabels = {}, {}
 
     -- guarda los textos que estan junto al boton Block (ahi sale el numero del cooldown)
     local function buildCooldownLabels(button)
@@ -286,32 +286,52 @@ local ok, err = pcall(function()
         end
 
         local value = nil
+
         for _, label in ipairs(cooldownLabels) do
-            if label.Parent and label.Visible and label.TextTransparency < 1 then
-                local n = tonumber((string.gsub(label.Text, "[^%d%.]", "")))
-                if n and n > 0 then
-                    value = n
-                    break
+            if label.Parent and label.Visible and label.TextTransparency < 1
+                and not ignoredLabels[label] then
+
+                -- solo cuenta un numero solo con "s" opcional ("26" o "26s"); nada de "70 ms", "44 fps", etc.
+                local text = string.lower((string.gsub(label.Text, "%s", "")))
+                local numberText = string.match(text, "^(%d+%.?%d*)s?$")
+                local n = numberText and tonumber(numberText)
+
+                if n and n > 0 and n <= 120 then
+                    local state = labelState[label]
+
+                    if not state then
+                        state = {value = n, changed = now, seen = now}
+                        labelState[label] = state
+                    else
+                        -- un cooldown solo baja; si sube enseguida es otro contador (ping, fps...)
+                        if n > state.value + 0.5 and now - state.seen < 2 then
+                            ignoredLabels[label] = true
+                            dbg("texto ignorado (no es cooldown):", label.Text)
+                            state = nil
+                        elseif n ~= state.value then
+                            state.value = n
+                            state.changed = now
+                        end
+
+                        if state then
+                            state.seen = now
+                        end
+                    end
+
+                    -- un numero que no baja en 3 s tampoco es un cooldown
+                    if state and now - state.changed <= 3 and not value then
+                        value = n
+                    end
+                else
+                    labelState[label] = nil
                 end
             end
         end
 
-        if not value then
-            lastCooldownValue = nil
-            return false
+        if value then
+            return true, value
         end
-
-        if value ~= lastCooldownValue then
-            lastCooldownValue = value
-            lastCooldownChange = now
-        end
-
-        -- un numero que no baja en 3 s no es un cooldown
-        if now - lastCooldownChange > 3 then
-            return false
-        end
-
-        return true, value
+        return false
     end
 
     -- puedes actuar: vivo y sin stun
