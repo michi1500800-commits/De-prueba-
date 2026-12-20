@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Slash Aimlock v2 (Shedletsky)
+-- NIGHTFALL HUB | Slash Aimlock v3 (Shedletsky)
 -- Se fija SOLO cuando usas la habilidad Slash: gira tu CUERPO y la CAMARA hacia
 -- el killer mas cercano al mismo tiempo, y se suelta solo despues de un momento.
 -- Detecta el Slash de dos formas:
@@ -218,7 +218,36 @@ local ok, err = pcall(function()
     local enabledAt = 0
     local pollConn, inputConn = nil, nil
 
-    -- busca el boton de Slash y sube hasta el contenedor del boton (el circulo)
+    -- palabras de OTRAS habilidades/botones: sirven para no subir hasta el panel de todas las habilidades
+    local OTHER_ABILITIES = {"chicken", "punch", "block", "charge", "sprint", "tripmine", "clone"}
+
+    local function matchesOther(item)
+        local text = ""
+        if item:IsA("TextLabel") or item:IsA("TextButton") then
+            text = string.lower(item.Text)
+        end
+        local name = string.lower(item.Name)
+
+        for _, word in ipairs(OTHER_ABILITIES) do
+            if string.find(name, word, 1, true) or string.find(text, word, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function mentionsOther(object)
+        if matchesOther(object) then return true end
+
+        for _, d in ipairs(object:GetDescendants()) do
+            if matchesOther(d) then
+                return true
+            end
+        end
+        return false
+    end
+
+    -- busca el objeto "Slash" y sube a su contenedor (el boton completo), sin pasar al panel de todas las habilidades
     local function findSlashButton()
         local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if not playerGui then return nil end
@@ -226,7 +255,7 @@ local ok, err = pcall(function()
         local found, bestScore = nil, 0
 
         for _, d in ipairs(playerGui:GetDescendants()) do
-            if d:IsA("GuiObject") and d.AbsoluteSize.X > 0 then
+            if d:IsA("GuiObject") then
                 local name = string.lower(d.Name)
                 local text = ""
                 if d:IsA("TextLabel") or d:IsA("TextButton") then
@@ -250,12 +279,11 @@ local ok, err = pcall(function()
 
         local container = found
         while container.Parent and container.Parent:IsA("GuiObject") do
-            local size = container.Parent.AbsoluteSize
-            if size.X > 170 or size.Y > 170 then break end
+            if mentionsOther(container.Parent) then break end
             container = container.Parent
         end
 
-        return container
+        return container, found
     end
 
     -- textos que estan dentro del boton (ahi sale el numero del cooldown)
@@ -263,19 +291,17 @@ local ok, err = pcall(function()
         cooldownLabels = {}
         lastBuild = os.clock()
 
-        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if not playerGui or not slashContainer then return end
+        if not slashContainer then return end
 
-        local p, s = slashContainer.AbsolutePosition, slashContainer.AbsoluteSize
-
-        for _, d in ipairs(playerGui:GetDescendants()) do
-            if d:IsA("TextLabel") or d:IsA("TextButton") then
-                local c = d.AbsolutePosition + d.AbsoluteSize / 2
-                if c.X >= p.X and c.X <= p.X + s.X and c.Y >= p.Y and c.Y <= p.Y + s.Y
-                    and string.lower(d.Text) ~= "slash" then
-                    cooldownLabels[#cooldownLabels + 1] = d
-                end
+        local function add(item)
+            if (item:IsA("TextLabel") or item:IsA("TextButton")) and string.lower(item.Text) ~= "slash" then
+                cooldownLabels[#cooldownLabels + 1] = item
             end
+        end
+
+        add(slashContainer)
+        for _, d in ipairs(slashContainer:GetDescendants()) do
+            add(d)
         end
 
         dbg("textos dentro del Slash:", #cooldownLabels)
@@ -298,31 +324,34 @@ local ok, err = pcall(function()
     local function refreshSlash()
         lastFind = os.clock()
 
-        local container = findSlashButton()
+        local container, raw = findSlashButton()
         if container and container ~= slashContainer then
             slashContainer = container
             buildCooldownLabels()
             lastCooling = nil
             warnedMissing = false
-            dbg("boton de Slash encontrado:", container:GetFullName())
+            dbg("Slash:", raw:GetFullName(), "| contenedor:", container:GetFullName(), "| tamano:", container.AbsoluteSize)
         end
     end
 
-    -- tocaste o clicaste dentro del boton de Slash
-    local function insideSlash(position)
+    -- tocaste o clicaste el boton de Slash (Roblox dice que objetos hay bajo el dedo)
+    local function touchedSlash(position)
         if not slashContainer or not slashContainer.Parent then return false end
 
-        local p, s = slashContainer.AbsolutePosition, slashContainer.AbsoluteSize
-        local pad = 10
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not playerGui then return false end
+
         local inset = GuiService:GetGuiInset().Y
 
         -- la posicion del input puede venir con o sin el margen superior de Roblox
         for _, y in ipairs({position.Y, position.Y - inset}) do
-            if position.X >= p.X - pad and position.X <= p.X + s.X + pad
-                and y >= p.Y - pad and y <= p.Y + s.Y + pad then
-                return true
+            for _, object in ipairs(playerGui:GetGuiObjectsAtPosition(position.X, y)) do
+                if object == slashContainer or object:IsDescendantOf(slashContainer) then
+                    return true
+                end
             end
         end
+
         return false
     end
 
@@ -365,7 +394,22 @@ local ok, err = pcall(function()
         local kind = input.UserInputType
         if kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1 then return end
 
-        if insideSlash(Vector2.new(input.Position.X, input.Position.Y)) and not cooldownLeft() then
+        local position = Vector2.new(input.Position.X, input.Position.Y)
+
+        if Config.Debug then
+            -- muestra que botones de habilidad hay bajo tu dedo (para ver si es el Slash)
+            local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            if playerGui then
+                for _, object in ipairs(playerGui:GetGuiObjectsAtPosition(position.X, position.Y)) do
+                    local path = object:GetFullName()
+                    if string.find(string.lower(path), "ability", 1, true) then
+                        dbg("toque sobre:", path)
+                    end
+                end
+            end
+        end
+
+        if touchedSlash(position) and not cooldownLeft() then
             triggerLock("boton")
         end
     end
