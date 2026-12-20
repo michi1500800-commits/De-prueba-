@@ -14,10 +14,11 @@ local LocalPlayer = Players.LocalPlayer
 --==================================================
 
 local Config = {
-    Width = 110,            -- ancho de la barra (pixeles)
-    Height = 20,            -- alto de la barra (pixeles)
-    TextSize = 14,
-    HeightOffset = 2.6,     -- studs por encima de la cabeza
+    Width = 70,             -- ancho de la barra (pixeles)
+    Height = 12,            -- alto de la barra (pixeles)
+    TextSize = 10,
+    Scale = 1,              -- multiplicador de tamano (tambien hay slider en el menu)
+    HeightOffset = 2.2,     -- studs por encima de la cabeza
     MaxDistance = 500,      -- distancia maxima a la que se ve la barra (studs)
     ColorByHealth = true,   -- verde -> amarillo -> rojo segun la vida (false = siempre verde)
 }
@@ -125,7 +126,7 @@ local ok, err = pcall(function()
         gui.Name = "NightfallHealthESP"
         gui.Adornee = head
         gui.AlwaysOnTop = true
-        gui.Size = UDim2.fromOffset(Config.Width, Config.Height)
+        gui.Size = UDim2.fromOffset(Config.Width * Config.Scale, Config.Height * Config.Scale)
         gui.StudsOffsetWorldSpace = Vector3.new(0, Config.HeightOffset, 0)
         gui.MaxDistance = Config.MaxDistance
         gui.ResetOnSpawn = false
@@ -148,8 +149,8 @@ local ok, err = pcall(function()
         -- hueco: lo que se ve cuando falta vida
         local inner = Instance.new("Frame")
         inner.Name = "Inner"
-        inner.Size = UDim2.new(1, -6, 1, -6)
-        inner.Position = UDim2.fromOffset(3, 3)
+        inner.Size = UDim2.new(1, -4, 1, -4)
+        inner.Position = UDim2.fromOffset(2, 2)
         inner.BackgroundColor3 = Color3.fromRGB(10, 38, 10)
         inner.BorderSizePixel = 0
         inner.ClipsDescendants = true
@@ -187,19 +188,19 @@ local ok, err = pcall(function()
         label.Size = UDim2.fromScale(1, 1)
         label.BackgroundTransparency = 1
         label.Font = Enum.Font.FredokaOne
-        label.TextSize = Config.TextSize
+        label.TextSize = math.max(math.floor(Config.TextSize * Config.Scale + 0.5), 6)
         label.TextColor3 = Color3.new(1, 1, 1)
         label.ZIndex = 5
         label.Parent = back
 
         local outline = Instance.new("UIStroke")
         outline.Color = Color3.new(0, 0, 0)
-        outline.Thickness = 2
+        outline.Thickness = 1.5
         outline.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
         outline.Parent = label
 
         local conns = {}
-        bars[character] = {gui = gui, conns = conns}
+        bars[character] = {gui = gui, conns = conns, label = label}
 
         local function update()
             local maxHealth = math.max(humanoid.MaxHealth, 1)
@@ -272,6 +273,23 @@ local ok, err = pcall(function()
         Default = false,
         Callback = function(Value)
             setEnabled(Value)
+        end,
+    })
+
+    Main:AddSlider("HealthESPSize", {
+        Text = "Bar size",
+        Default = Config.Scale,
+        Min = 0.5,
+        Max = 2,
+        Rounding = 1,
+        Suffix = "x",
+        Callback = function(Value)
+            Config.Scale = Value
+
+            for _, bar in pairs(bars) do
+                bar.gui.Size = UDim2.fromOffset(Config.Width * Value, Config.Height * Value)
+                bar.label.TextSize = math.max(math.floor(Config.TextSize * Value + 0.5), 6)
+            end
         end,
     })
 
