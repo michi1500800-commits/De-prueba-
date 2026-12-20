@@ -1,8 +1,8 @@
 --==================================================
--- NIGHTFALL HUB | Auto Block v6 (animacion M1 + hitbox + rango ajustable)
--- Bloquea al instante cuando:
---   A) el killer esta dentro del rango y sale un poco de hitbox
---   B) la hitbox (ahora o ya crecida) llega al rango, este donde este el killer
+-- NIGHTFALL HUB | Auto Block v8 (killer en el circulo + animacion de ataque)
+-- Bloquea solo cuando el killer esta DENTRO del circulo de rango y empieza un ataque
+-- (animacion M1 aprendida). Ya no bloquea por hitbox, asi que las fintas fuera del
+-- circulo no gastan el Block.
 -- Incluye ESP azul del rango.
 --==================================================
 
@@ -24,9 +24,8 @@ local LocalPlayer = Players.LocalPlayer
 local Config = {
     RangeRadius = 3.6,    -- radio de la capsula (studs)
     RangeHeight = 8.5,    -- alto total de la capsula (studs)
-    KillerReach = 1.5,    -- cuerpo del killer: cuenta como "dentro" si lo toca
+    KillerReach = 1.0,    -- cuerpo del killer: cuenta como "dentro" si su cuerpo toca el circulo
     M1Window = 15,        -- una animacion que se repite 2 veces en este tiempo (s) cuenta como M1
-    AnimDistance = 12,    -- distancia maxima del killer para bloquear al empezar su animacion
     WatchTime = 0.6,      -- segundos que se vigila cada hitbox
     Guard = 0.15,         -- minimo entre dos pulsaciones de Block
     ESPColor = Color3.fromRGB(60, 140, 255),
@@ -108,26 +107,6 @@ local ok, err = pcall(function()
         return pingCache
     end
 
-    -- margen extra por ping: te mueves mientras el golpe te llega
-    local function lagMargin(root)
-        local v = root.AssemblyLinearVelocity
-        local speed = Vector3.new(v.X, 0, v.Z).Magnitude
-        return 0.5 + math.min(speed * getPing(), 3)
-    end
-
-    -- tamanos finales de hitbox ya medidos (solo lectura, del script anterior)
-    local HitboxMax = {}
-    pcall(function()
-        if isfile and isfile("MiniBlock/Data.json") then
-            local data = HttpService:JSONDecode(readfile("MiniBlock/Data.json"))
-            for key, size in pairs(data.Box or {}) do
-                if type(size) == "table" and #size == 3 then
-                    HitboxMax[key] = Vector3.new(size[1], size[2], size[3])
-                end
-            end
-        end
-    end)
-
     --==================================================
     -- RANGO (capsula vertical centrada en tu root)
     --==================================================
@@ -142,27 +121,6 @@ local ok, err = pcall(function()
         local dy = math.max(math.abs(point.Y - c.Y) - halfSegment(), 0)
         local dx, dz = point.X - c.X, point.Z - c.Z
         return math.sqrt(dx * dx + dy * dy + dz * dz) <= Config.RangeRadius + extra
-    end
-
-    -- una caja (hitbox con su tamano) toca el rango
-    local function boxReachesRange(cf, size, root, extra)
-        local half = size / 2
-        local c = root.Position
-        local seg = halfSegment()
-        local a = c - Vector3.new(0, seg, 0)
-        local b = c + Vector3.new(0, seg, 0)
-        local reach = Config.RangeRadius + extra
-
-        for i = 0, 4 do
-            local l = cf:PointToObjectSpace(a:Lerp(b, i / 4))
-            local ox = math.max(math.abs(l.X) - half.X, 0)
-            local oy = math.max(math.abs(l.Y) - half.Y, 0)
-            local oz = math.max(math.abs(l.Z) - half.Z, 0)
-            if ox * ox + oy * oy + oz * oz <= reach * reach then
-                return true
-            end
-        end
-        return false
     end
 
     --==================================================
@@ -514,7 +472,7 @@ local ok, err = pcall(function()
             end
         end
 
-        if not entry or entry.learned then return end
+        if not entry or entry.learned or entry.length > 2.5 then return end
         entry.learned = true
 
         local windup = started - entry.start
@@ -537,7 +495,7 @@ local ok, err = pcall(function()
         end)
     end
 
-    -- animacion M1 detectada: bloquea al empezar (o con el tiempo aprendido, si ya se conoce)
+    -- animacion de ataque conocida: bloquea solo si el killer esta dentro del circulo
     local function scheduleEarly(killer, entry)
         if not State.Enabled or not State.Early then return end
 
@@ -545,51 +503,45 @@ local ok, err = pcall(function()
         local hasTiming = data and data.count >= 2
 
         task.spawn(function()
+            -- con timing aprendido el golpe cae a mitad de la ventana del Block (no al borde),
+            -- asi no llega tarde. Si el killer esta pegado (windup corto) el delay sale 0
+            -- y bloquea apenas empieza la animacion.
+            local delay = 0
             if hasTiming then
-                -- el Block tarda un ping en llegar al servidor: se pulsa ese tiempo antes del golpe
-                local delay = math.max(data.windup - getPing() - 0.04, 0)
+                delay = math.max(data.windup - getPing() - 0.5, 0)
+            end
 
-                while os.clock() - entry.start < delay do
-                    if not entry.track.IsPlaying then
-                        dbg("anticipado cancelado (finta):", killer.Name)
-                        return
-                    end
-                    RunService.Heartbeat:Wait()
-                end
-
+            while os.clock() - entry.start < delay do
                 if not entry.track.IsPlaying then
                     dbg("anticipado cancelado (finta):", killer.Name)
                     return
                 end
+                RunService.Heartbeat:Wait()
             end
 
-            local root = getMyRoot()
-            local killerRoot = killer:FindFirstChild("HumanoidRootPart")
-            if not root or not killerRoot then return end
+            -- si el killer aun no esta en el circulo, sigue vigilando hasta el momento del golpe
+            -- (por si se te viene encima durante el ataque)
+            local deadline = entry.start + (hasTiming and (data.windup + 0.05) or 0.45)
 
-            local margin = lagMargin(root)
-            local shouldBlock = false
+            while true do
+                local root = getMyRoot()
+                local killerRoot = killer:FindFirstChild("HumanoidRootPart")
+                if not root or not killerRoot then return end
 
-            if pointInRange(killerRoot.Position, root, Config.KillerReach + margin) then
-                shouldBlock = true
-            elseif hasTiming then
-                shouldBlock = boxReachesRange(killerRoot.CFrame * data.offset, data.size, root, margin)
-            else
-                -- todavia no se conoce su hitbox: killer cerca y mirando hacia ti
-                local offset = root.Position - killerRoot.Position
-                local distance = offset.Magnitude
-                if distance > 0.01 then
-                    local facing = killerRoot.CFrame.LookVector:Dot(offset / distance)
-                    shouldBlock = distance <= math.max(Config.AnimDistance, Config.RangeRadius + Config.KillerReach) + margin and facing > 0
+                if pointInRange(killerRoot.Position, root, Config.KillerReach) then
+                    earlyPressed[killer] = os.clock()
+                    pressBlock("animacion M1 | " .. killer.Name)
+                    return
                 end
+
+                if os.clock() >= deadline or not entry.track.IsPlaying then
+                    break
+                end
+
+                RunService.Heartbeat:Wait()
             end
 
-            if shouldBlock then
-                earlyPressed[killer] = os.clock()
-                pressBlock("animacion M1 | " .. killer.Name)
-            else
-                dbg("animacion M1: el golpe no te alcanza |", killer.Name)
-            end
+            dbg("animacion M1: el killer no entro al rango |", killer.Name)
         end)
     end
 
@@ -601,6 +553,7 @@ local ok, err = pcall(function()
         local entry = {
             track = track,
             id = id,
+            length = track.Length,
             start = os.clock(),
             key = normalize(killer.Name) .. "|" .. id,
         }
@@ -635,7 +588,7 @@ local ok, err = pcall(function()
             end
         end
 
-        if m1Keys[entry.key] then
+        if m1Keys[entry.key] or Learned[entry.key] then
             scheduleEarly(killer, entry)
         end
     end
@@ -712,97 +665,21 @@ local ok, err = pcall(function()
         return best, bestRoot
     end
 
+    -- la hitbox NO bloquea nada: solo se usa para aprender que animacion es un ataque
     local function watchHitbox(part)
         if hitboxSeen[part] then return end
         hitboxSeen[part] = true
 
         task.spawn(function()
             local started = os.clock()
-            local lastSize, lastTime = part.Size, started
-            local growth = Vector3.new(0, 0, 0)
-            local blocked = false
-            local confirm = 0
-            local lastReason = "sin killer"
-            local learnStarted = false
 
-            -- se revisa YA (sin esperar un frame) y luego cada Heartbeat
-            while not blocked and part.Parent and State.Enabled
-                and os.clock() - started <= Config.WatchTime do
-
-                local now = os.clock()
-                local size = part.Size
-                local dt = now - lastTime
-
-                -- cuanto crece la hitbox por segundo (nunca negativo)
-                if dt > 0.004 then
-                    local rate = (size - lastSize) / dt
-                    growth = Vector3.new(math.max(rate.X, 0), math.max(rate.Y, 0), math.max(rate.Z, 0))
-                    lastSize, lastTime = size, now
-                end
-
+            while part.Parent and State.Enabled and os.clock() - started <= Config.WatchTime do
                 local killer, killerRoot = hitboxOwner(part)
-                local root = getMyRoot()
-
-                if killer and killerRoot and not learnStarted then
-                    learnStarted = true
+                if killer and killerRoot then
                     startLearning(part, killer, killerRoot, started)
+                    return
                 end
-
-                if killer and earlyPressed[killer] and os.clock() - earlyPressed[killer] < 1.0 then
-                    blocked = true
-                    dbg("ya bloqueado por anticipacion |", killer.Name)
-                end
-
-                if not blocked and killer and killerRoot and root then
-                    local margin = lagMargin(root)
-
-                    -- A) el killer esta dentro del rango: bloquea con el primer pedacito de hitbox
-                    if pointInRange(killerRoot.Position, root, Config.KillerReach + margin) then
-                        blocked = true
-                        pressBlock("killer en rango | " .. killer.Name)
-
-                    -- B) la hitbox ya toca el rango
-                    elseif boxReachesRange(part.CFrame, size, root, margin) then
-                        blocked = true
-                        pressBlock("hitbox toca el rango | " .. killer.Name)
-
-                    -- C) la hitbox va a llegar al rango (tamano esperado);
-                    -- aqui se pide confirmarlo 2 frames seguidos para no gastar el Block en fintas
-                    else
-                        local look = math.clamp(getPing() + 0.1, 0.05, 0.4)
-                        local expected = size + growth * look
-                        local learned = HitboxMax[normalize(killer.Name) .. "|" .. part.Name]
-
-                        if learned then
-                            expected = Vector3.new(
-                                math.max(expected.X, learned.X),
-                                math.max(expected.Y, learned.Y),
-                                math.max(expected.Z, learned.Z)
-                            )
-                        end
-
-                        if boxReachesRange(part.CFrame, expected, root, margin) then
-                            confirm += 1
-                            lastReason = "llegaria al rango pero no se confirmo (finta?)"
-
-                            if confirm >= 2 then
-                                blocked = true
-                                pressBlock("hitbox llegara al rango | " .. killer.Name)
-                            end
-                        else
-                            confirm = 0
-                            lastReason = "la hitbox no llega al rango"
-                        end
-                    end
-                end
-
-                if not blocked then
-                    RunService.Heartbeat:Wait()
-                end
-            end
-
-            if not blocked then
-                dbg("hitbox descartada:", lastReason)
+                RunService.Heartbeat:Wait()
             end
         end)
     end
@@ -951,7 +828,7 @@ local ok, err = pcall(function()
 
     Main:AddToggle("AutoBlock", {
         Text = "Auto Block",
-        Tooltip = "Blocks instantly when a killer hitbox is about to reach your block range, or the killer is inside it.",
+        Tooltip = "Blocks when a killer starts an attack while inside your block range circle.",
         Default = false,
         Callback = function(Value)
             setEnabled(Value)
