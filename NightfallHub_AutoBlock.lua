@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Auto Block v3.1 (hitbox + rango + estado + cooldown)
+-- NIGHTFALL HUB | Auto Block v4 (hitbox + rango + anticipacion aprendida)
 -- Bloquea al instante cuando:
 --   A) el killer esta dentro del rango y sale un poco de hitbox
 --   B) la hitbox (ahora o ya crecida) llega al rango, este donde este el killer
@@ -35,6 +35,7 @@ local Config = {
 local State = {
     Enabled = false,
     ESP = true,
+    Early = true,
 }
 
 --==================================================
@@ -394,6 +395,224 @@ local ok, err = pcall(function()
     end
 
     --==================================================
+    -- APRENDIZAJE Y ANTICIPACION
+    -- Aprende solo cuanto tarda cada ataque (animacion -> hitbox), y el tamano y
+    -- la posicion de su hitbox. Con eso bloquea ANTES de que aparezca la hitbox.
+    -- La clave usa el ID de la animacion, asi que cada skin se aprende sola.
+    --==================================================
+
+    local LEARN_FOLDER = "NightfallHub"
+    local LEARN_FILE = "NightfallHub/AutoBlockLearn.json"
+    local Learned = {}
+    local recentTracks = setmetatable({}, {__mode = "k"})
+    local earlyPressed = setmetatable({}, {__mode = "k"})
+    local animConns = {}
+    local saveQueued = false
+
+    pcall(function()
+        if isfile and isfile(LEARN_FILE) then
+            local data = HttpService:JSONDecode(readfile(LEARN_FILE))
+            for key, a in pairs(data) do
+                if type(a) == "table" and a.w and a.s and a.o and #a.s == 3 and #a.o == 12 then
+                    Learned[key] = {
+                        windup = a.w,
+                        count = a.n or 1,
+                        size = Vector3.new(a.s[1], a.s[2], a.s[3]),
+                        offset = CFrame.new(table.unpack(a.o)),
+                        off = 0,
+                    }
+                end
+            end
+        end
+    end)
+
+    local function saveLearned()
+        if saveQueued then return end
+        saveQueued = true
+
+        task.delay(5, function()
+            saveQueued = false
+            pcall(function()
+                if not writefile then return end
+                if makefolder and isfolder and not isfolder(LEARN_FOLDER) then
+                    makefolder(LEARN_FOLDER)
+                end
+
+                local out = {}
+                for key, a in pairs(Learned) do
+                    out[key] = {
+                        w = a.windup,
+                        n = a.count,
+                        s = {a.size.X, a.size.Y, a.size.Z},
+                        o = {a.offset:GetComponents()},
+                    }
+                end
+                writefile(LEARN_FILE, HttpService:JSONEncode(out))
+            end)
+        end)
+    end
+
+    local function commitLearn(entry, windup, size, offset)
+        local key = entry.key
+        local d = Learned[key]
+
+        if not d then
+            Learned[key] = {windup = windup, size = size, offset = offset, count = 1, off = 0}
+        elseif math.abs(d.windup - windup) > 0.15 then
+            -- no coincide con lo aprendido; si pasa seguido, se aprende de nuevo desde cero
+            d.off = (d.off or 0) + 1
+            if d.off >= 3 then
+                Learned[key] = {windup = windup, size = size, offset = offset, count = 1, off = 0}
+            else
+                return
+            end
+        else
+            local n = d.count
+            d.windup = (d.windup * n + windup) / (n + 1)
+            d.size = d.size:Lerp(size, 1 / (n + 1))
+            d.offset = d.offset:Lerp(offset, 1 / (n + 1))
+            d.count = n + 1
+        end
+
+        dbg("aprendido:", key, "windup", string.format("%.2f", Learned[key].windup), "muestras", Learned[key].count)
+        saveLearned()
+    end
+
+    -- cuando sale una hitbox, mira que animacion del killer acaba de empezar y aprende de ella
+    local function startLearning(part, killer, killerRoot, started)
+        local list = recentTracks[killer]
+        if not list then return end
+
+        local entry = nil
+        for i = #list, 1, -1 do
+            local age = started - list[i].start
+            if age >= 0 and age <= 1.5 then
+                entry = list[i]
+                break
+            end
+        end
+
+        if not entry or entry.learned then return end
+        entry.learned = true
+
+        local windup = started - entry.start
+
+        task.spawn(function()
+            local maxSize = part.Size
+            local offset = killerRoot.CFrame:ToObjectSpace(part.CFrame)
+            local t0 = os.clock()
+
+            while part.Parent and os.clock() - t0 < 1.0 do
+                local size = part.Size
+                if size.Magnitude >= maxSize.Magnitude then
+                    maxSize = size
+                    offset = killerRoot.CFrame:ToObjectSpace(part.CFrame)
+                end
+                RunService.Heartbeat:Wait()
+            end
+
+            commitLearn(entry, windup, maxSize, offset)
+        end)
+    end
+
+    -- ataque ya aprendido: espera lo justo y bloquea antes de que salga la hitbox
+    local function scheduleEarly(killer, entry)
+        if not State.Enabled or not State.Early then return end
+
+        local data = Learned[entry.key]
+        if not data or data.count < 2 then return end
+
+        task.spawn(function()
+            -- el Block tarda un ping en llegar al servidor: se pulsa ese tiempo antes del golpe
+            local delay = math.max(data.windup - getPing() - 0.04, 0)
+
+            while os.clock() - entry.start < delay do
+                if not entry.track.IsPlaying then
+                    dbg("anticipado cancelado (finta):", killer.Name)
+                    return
+                end
+                RunService.Heartbeat:Wait()
+            end
+
+            if not entry.track.IsPlaying then
+                dbg("anticipado cancelado (finta):", killer.Name)
+                return
+            end
+
+            local root = getMyRoot()
+            local killerRoot = killer:FindFirstChild("HumanoidRootPart")
+            if not root or not killerRoot then return end
+
+            local margin = lagMargin(root)
+            local predicted = killerRoot.CFrame * data.offset
+
+            if pointInRange(killerRoot.Position, root, Config.KillerReach + margin)
+                or boxReachesRange(predicted, data.size, root, margin) then
+                earlyPressed[killer] = os.clock()
+                pressBlock("anticipado | " .. killer.Name)
+            else
+                dbg("anticipado: no llega al rango |", killer.Name)
+            end
+        end)
+    end
+
+    local function onTrackPlayed(killer, track)
+        local animation = track.Animation
+        local id = animation and animation.AnimationId or ""
+        if id == "" or track.Looped then return end
+
+        local entry = {
+            track = track,
+            id = id,
+            start = os.clock(),
+            key = normalize(killer.Name) .. "|" .. id,
+        }
+
+        local list = recentTracks[killer]
+        if not list then
+            list = {}
+            recentTracks[killer] = list
+        end
+
+        list[#list + 1] = entry
+        while #list > 8 do
+            table.remove(list, 1)
+        end
+
+        scheduleEarly(killer, entry)
+    end
+
+    local function hookKiller(killer, animator)
+        if animConns[animator] then return end
+
+        animConns[animator] = animator.AnimationPlayed:Connect(function(track)
+            pcall(onTrackPlayed, killer, track)
+        end)
+
+        dbg("animaciones vigiladas:", killer.Name)
+    end
+
+    local function unhookAll()
+        for animator, conn in pairs(animConns) do
+            conn:Disconnect()
+            animConns[animator] = nil
+        end
+    end
+
+    local function hookExistingKillers()
+        local playersFolder = Workspace:FindFirstChild("Players")
+        local killersFolder = playersFolder and playersFolder:FindFirstChild("Killers")
+        if not killersFolder then return end
+
+        for _, killer in ipairs(killersFolder:GetChildren()) do
+            local animator = killer:FindFirstChildWhichIsA("Animator", true)
+            if animator then
+                hookKiller(killer, animator)
+            end
+        end
+    end
+
+    --==================================================
     -- DETECCION POR HITBOX
     --==================================================
 
@@ -445,6 +664,7 @@ local ok, err = pcall(function()
             local blocked = false
             local confirm = 0
             local lastReason = "sin killer"
+            local learnStarted = false
 
             -- se revisa YA (sin esperar un frame) y luego cada Heartbeat
             while not blocked and part.Parent and State.Enabled
@@ -464,7 +684,17 @@ local ok, err = pcall(function()
                 local killer, killerRoot = hitboxOwner(part)
                 local root = getMyRoot()
 
-                if killer and killerRoot and root then
+                if killer and killerRoot and not learnStarted then
+                    learnStarted = true
+                    startLearning(part, killer, killerRoot, started)
+                end
+
+                if killer and earlyPressed[killer] and os.clock() - earlyPressed[killer] < 1.0 then
+                    blocked = true
+                    dbg("ya bloqueado por anticipacion |", killer.Name)
+                end
+
+                if not blocked and killer and killerRoot and root then
                     local margin = lagMargin(root)
 
                     -- A) el killer esta dentro del rango: bloquea con el primer pedacito de hitbox
@@ -519,6 +749,14 @@ local ok, err = pcall(function()
     end
 
     local function onDescendant(inst)
+        if inst:IsA("Animator") then
+            local model = inst:FindFirstAncestorOfClass("Model")
+            if model and model.Parent and model.Parent.Name == "Killers" then
+                hookKiller(model, inst)
+            end
+            return
+        end
+
         if not inst:IsA("BasePart") then return end
         if not string.find(string.lower(inst.Name), "hitbox", 1, true) then return end
 
@@ -536,6 +774,7 @@ local ok, err = pcall(function()
             hitboxConn:Disconnect()
             hitboxConn = nil
         end
+        unhookAll()
 
         if value then
             blockButton = findBlockButton()
@@ -545,6 +784,7 @@ local ok, err = pcall(function()
             hitboxConn = Workspace.DescendantAdded:Connect(function(inst)
                 pcall(onDescendant, inst)
             end)
+            hookExistingKillers()
         end
     end
 
@@ -632,6 +872,15 @@ local ok, err = pcall(function()
         Callback = function(Value)
             State.ESP = Value
             buildESP()
+        end,
+    })
+
+    Main:AddToggle("EarlyBlock", {
+        Text = "Early Block",
+        Tooltip = "Learns each attack's timing and blocks before the hitbox appears. Needs a couple of hits per attack to learn.",
+        Default = State.Early,
+        Callback = function(Value)
+            State.Early = Value
         end,
     })
 
