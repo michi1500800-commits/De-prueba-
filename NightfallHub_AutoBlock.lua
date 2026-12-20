@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Auto Block v4 (hitbox + rango + anticipacion aprendida)
+-- NIGHTFALL HUB | Auto Block v5 (animacion M1 + hitbox + rango)
 -- Bloquea al instante cuando:
 --   A) el killer esta dentro del rango y sale un poco de hitbox
 --   B) la hitbox (ahora o ya crecida) llega al rango, este donde este el killer
@@ -25,6 +25,8 @@ local Config = {
     RangeRadius = 3.6,    -- radio de la capsula (studs)
     RangeHeight = 8.5,    -- alto total de la capsula (studs)
     KillerReach = 1.5,    -- cuerpo del killer: cuenta como "dentro" si lo toca
+    M1Window = 7,         -- una animacion que se repite 2 veces en este tiempo (s) cuenta como M1
+    AnimDistance = 12,    -- distancia maxima del killer para bloquear al empezar su animacion
     WatchTime = 0.6,      -- segundos que se vigila cada hitbox
     Guard = 0.15,         -- minimo entre dos pulsaciones de Block
     ESPColor = Color3.fromRGB(60, 140, 255),
@@ -409,6 +411,38 @@ local ok, err = pcall(function()
     local animConns = {}
     local saveQueued = false
 
+    local M1_FILE = "NightfallHub/AutoBlockM1.json"
+    local m1Keys = {}
+    local playHistory = {}
+    local m1SaveQueued = false
+
+    pcall(function()
+        if isfile and isfile(M1_FILE) then
+            local data = HttpService:JSONDecode(readfile(M1_FILE))
+            for key, value in pairs(data) do
+                if value == true then
+                    m1Keys[key] = true
+                end
+            end
+        end
+    end)
+
+    local function saveM1()
+        if m1SaveQueued then return end
+        m1SaveQueued = true
+
+        task.delay(3, function()
+            m1SaveQueued = false
+            pcall(function()
+                if not writefile then return end
+                if makefolder and isfolder and not isfolder(LEARN_FOLDER) then
+                    makefolder(LEARN_FOLDER)
+                end
+                writefile(M1_FILE, HttpService:JSONEncode(m1Keys))
+            end)
+        end)
+    end
+
     pcall(function()
         if isfile and isfile(LEARN_FILE) then
             local data = HttpService:JSONDecode(readfile(LEARN_FILE))
@@ -515,28 +549,30 @@ local ok, err = pcall(function()
         end)
     end
 
-    -- ataque ya aprendido: espera lo justo y bloquea antes de que salga la hitbox
+    -- animacion M1 detectada: bloquea al empezar (o con el tiempo aprendido, si ya se conoce)
     local function scheduleEarly(killer, entry)
         if not State.Enabled or not State.Early then return end
 
         local data = Learned[entry.key]
-        if not data or data.count < 2 then return end
+        local hasTiming = data and data.count >= 2
 
         task.spawn(function()
-            -- el Block tarda un ping en llegar al servidor: se pulsa ese tiempo antes del golpe
-            local delay = math.max(data.windup - getPing() - 0.04, 0)
+            if hasTiming then
+                -- el Block tarda un ping en llegar al servidor: se pulsa ese tiempo antes del golpe
+                local delay = math.max(data.windup - getPing() - 0.04, 0)
 
-            while os.clock() - entry.start < delay do
+                while os.clock() - entry.start < delay do
+                    if not entry.track.IsPlaying then
+                        dbg("anticipado cancelado (finta):", killer.Name)
+                        return
+                    end
+                    RunService.Heartbeat:Wait()
+                end
+
                 if not entry.track.IsPlaying then
                     dbg("anticipado cancelado (finta):", killer.Name)
                     return
                 end
-                RunService.Heartbeat:Wait()
-            end
-
-            if not entry.track.IsPlaying then
-                dbg("anticipado cancelado (finta):", killer.Name)
-                return
             end
 
             local root = getMyRoot()
@@ -544,14 +580,27 @@ local ok, err = pcall(function()
             if not root or not killerRoot then return end
 
             local margin = lagMargin(root)
-            local predicted = killerRoot.CFrame * data.offset
+            local shouldBlock = false
 
-            if pointInRange(killerRoot.Position, root, Config.KillerReach + margin)
-                or boxReachesRange(predicted, data.size, root, margin) then
-                earlyPressed[killer] = os.clock()
-                pressBlock("anticipado | " .. killer.Name)
+            if pointInRange(killerRoot.Position, root, Config.KillerReach + margin) then
+                shouldBlock = true
+            elseif hasTiming then
+                shouldBlock = boxReachesRange(killerRoot.CFrame * data.offset, data.size, root, margin)
             else
-                dbg("anticipado: no llega al rango |", killer.Name)
+                -- todavia no se conoce su hitbox: killer cerca y mirando hacia ti
+                local offset = root.Position - killerRoot.Position
+                local distance = offset.Magnitude
+                if distance > 0.01 then
+                    local facing = killerRoot.CFrame.LookVector:Dot(offset / distance)
+                    shouldBlock = distance <= Config.AnimDistance + margin and facing > 0
+                end
+            end
+
+            if shouldBlock then
+                earlyPressed[killer] = os.clock()
+                pressBlock("animacion M1 | " .. killer.Name)
+            else
+                dbg("animacion M1: el golpe no te alcanza |", killer.Name)
             end
         end)
     end
@@ -579,7 +628,29 @@ local ok, err = pcall(function()
             table.remove(list, 1)
         end
 
-        scheduleEarly(killer, entry)
+        -- una animacion corta que se repite 2 veces en 7 s cuenta como M1
+        if track.Length <= 2.5 then
+            local times = playHistory[entry.key]
+            if not times then
+                times = {}
+                playHistory[entry.key] = times
+            end
+
+            times[#times + 1] = entry.start
+            while #times > 0 and entry.start - times[1] > Config.M1Window do
+                table.remove(times, 1)
+            end
+
+            if #times >= 2 and not m1Keys[entry.key] then
+                m1Keys[entry.key] = true
+                dbg("M1 detectado:", entry.key)
+                saveM1()
+            end
+        end
+
+        if m1Keys[entry.key] then
+            scheduleEarly(killer, entry)
+        end
     end
 
     local function hookKiller(killer, animator)
@@ -877,7 +948,7 @@ local ok, err = pcall(function()
 
     Main:AddToggle("EarlyBlock", {
         Text = "Early Block",
-        Tooltip = "Learns each attack's timing and blocks before the hitbox appears. Needs a couple of hits per attack to learn.",
+        Tooltip = "Blocks on the killer's attack animation. An animation repeated 2 times within 7s counts as M1.",
         Default = State.Early,
         Callback = function(Value)
             State.Early = Value
