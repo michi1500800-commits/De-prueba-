@@ -1,15 +1,17 @@
 --==================================================
--- NIGHTFALL HUB | Slash Aimlock (Shedletsky)
--- Fija al killer: gira tu CUERPO y la CAMARA hacia el al mismo tiempo,
--- para que el Slash salga justo hacia el.
--- Se activa con un boton flotante (arrastrable).
+-- NIGHTFALL HUB | Slash Aimlock v2 (Shedletsky)
+-- Se fija SOLO cuando usas la habilidad Slash: gira tu CUERPO y la CAMARA hacia
+-- el killer mas cercano al mismo tiempo, y se suelta solo despues de un momento.
+-- Detecta el Slash de dos formas:
+--   1) tocas / clicas el boton de Slash
+--   2) aparece el cooldown del Slash (sirve tambien si lo usas con teclado)
 --==================================================
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 local Workspace = game:GetService("Workspace")
-local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -18,15 +20,15 @@ local LocalPlayer = Players.LocalPlayer
 --==================================================
 
 local Config = {
-    MaxDistance = 40,     -- distancia maxima al killer para fijarlo (studs)
-    AimHeight = 0.5,      -- a que altura del killer apunta (studs sobre su root)
-    ButtonSize = 58,      -- tamano del boton flotante (pixeles)
-    AccentColor = Color3.fromRGB(60, 140, 255),
+    MaxDistance = 40,   -- distancia maxima al killer para fijarlo (studs)
+    AimHeight = 0.5,    -- a que altura del killer apunta (studs sobre su root)
+    LockTime = 1.2,     -- cuanto tiempo se queda fijado despues de usar Slash (segundos)
+    Debug = false,
 }
 
 local State = {
-    Enabled = false,   -- funcion activa (boton flotante visible)
-    Locked = false,    -- fijando al killer ahora mismo
+    Enabled = false,    -- funcion activa
+    Locked = false,     -- fijando al killer ahora mismo
 }
 
 local BIND_NAME = "NightfallSlashAimlock"
@@ -57,6 +59,16 @@ local Window = Library:CreateWindow({
 
 local Tab = Window:AddTab("Shedletsky", "crosshair")
 local Main = Tab:AddLeftGroupbox("Slash Aimlock")
+
+local function notify(text)
+    Library:Notify({Title = "NIGHTFALL HUB", Description = tostring(text), Time = 4})
+end
+
+local function dbg(...)
+    if Config.Debug then
+        print("[NIGHTFALL SLASH]", ...)
+    end
+end
 
 local ok, err = pcall(function()
 
@@ -107,7 +119,16 @@ local ok, err = pcall(function()
     -- FIJAR: cuerpo + camara a la vez (cada frame, despues del script de camara del juego)
     --==================================================
 
+    local lockUntil = 0
+    local setLocked
+
     local function step()
+        -- se suelta solo cuando pasa el tiempo
+        if os.clock() >= lockUntil then
+            setLocked(false)
+            return
+        end
+
         local camera = Workspace.CurrentCamera
         local character = LocalPlayer.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -147,21 +168,9 @@ local ok, err = pcall(function()
         end
     end
 
-    local buttonRef = nil
+    setLocked = function(value)
+        if State.Locked == value then return end
 
-    local function updateButton()
-        if not buttonRef then return end
-
-        if State.Locked then
-            buttonRef.Text = "LOCKED"
-            buttonRef.BackgroundColor3 = Config.AccentColor
-        else
-            buttonRef.Text = "LOCK"
-            buttonRef.BackgroundColor3 = Color3.fromRGB(10, 20, 48)
-        end
-    end
-
-    local function setLocked(value)
         State.Locked = value
         currentTarget = nil
 
@@ -176,126 +185,218 @@ local ok, err = pcall(function()
             if humanoid then
                 humanoid.AutoRotate = true
             end
+            dbg("lock terminado")
         end
+    end
 
-        updateButton()
+    local lastTrigger = 0
+
+    local function triggerLock(reason)
+        if not State.Enabled then return end
+
+        local now = os.clock()
+        if now - lastTrigger < 1 then return end
+        lastTrigger = now
+
+        lockUntil = now + Config.LockTime
+        dbg("Slash detectado:", reason)
+
+        if not State.Locked then
+            setLocked(true)
+        end
     end
 
     --==================================================
-    -- BOTON FLOTANTE (arrastrable)
+    -- DETECTAR EL USO DEL SLASH
     --==================================================
 
-    local screenGui = nil
-    local uiConns = {}
+    local slashContainer = nil
+    local cooldownLabels = {}
+    local lastFind, lastBuild = 0, 0
+    local lastCooling = nil
+    local warnedMissing = false
+    local enabledAt = 0
+    local pollConn, inputConn = nil, nil
 
-    local function guiParent()
-        local okParent, parent = pcall(function()
-            return (gethui and gethui()) or CoreGui
-        end)
-        return okParent and parent or CoreGui
-    end
+    -- busca el boton de Slash y sube hasta el contenedor del boton (el circulo)
+    local function findSlashButton()
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not playerGui then return nil end
 
-    local function destroyButton()
-        for _, connection in ipairs(uiConns) do
-            connection:Disconnect()
-        end
-        table.clear(uiConns)
+        local found, bestScore = nil, 0
 
-        if screenGui then
-            pcall(function() screenGui:Destroy() end)
-            screenGui = nil
-        end
-        buttonRef = nil
-    end
-
-    local function createButton()
-        destroyButton()
-
-        screenGui = Instance.new("ScreenGui")
-        screenGui.Name = "NightfallSlashLock"
-        screenGui.ResetOnSpawn = false
-        screenGui.IgnoreGuiInset = true
-        screenGui.DisplayOrder = 50
-        screenGui.Parent = guiParent()
-
-        local button = Instance.new("TextButton")
-        button.Name = "LockButton"
-        button.Size = UDim2.fromOffset(Config.ButtonSize, Config.ButtonSize)
-        button.Position = UDim2.new(1, -(Config.ButtonSize + 30), 0.4, 0)
-        button.AutoButtonColor = false
-        button.BackgroundTransparency = 0.1
-        button.BorderSizePixel = 0
-        button.Font = Enum.Font.GothamBold
-        button.TextSize = 12
-        button.TextColor3 = Color3.new(1, 1, 1)
-        button.Parent = screenGui
-
-        local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(1, 0)
-        corner.Parent = button
-
-        local stroke = Instance.new("UIStroke")
-        stroke.Color = Config.AccentColor
-        stroke.Thickness = 2
-        stroke.Parent = button
-
-        buttonRef = button
-        updateButton()
-
-        -- arrastrar con el dedo; un toque corto activa/desactiva el lock
-        local dragging, moved = false, false
-        local dragStart, startPos
-
-        uiConns[#uiConns + 1] = button.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.Touch
-                or input.UserInputType == Enum.UserInputType.MouseButton1 then
-
-                dragging, moved = true, false
-                dragStart = input.Position
-                startPos = button.Position
-
-                local changed
-                changed = input.Changed:Connect(function()
-                    if input.UserInputState == Enum.UserInputState.End then
-                        changed:Disconnect()
-                        dragging = false
-                        if not moved then
-                            setLocked(not State.Locked)
-                        end
-                    end
-                end)
-            end
-        end)
-
-        uiConns[#uiConns + 1] = UserInputService.InputChanged:Connect(function(input)
-            if not dragging then return end
-
-            if input.UserInputType == Enum.UserInputType.Touch
-                or input.UserInputType == Enum.UserInputType.MouseMovement then
-
-                local delta = input.Position - dragStart
-                if delta.Magnitude > 8 then
-                    moved = true
+        for _, d in ipairs(playerGui:GetDescendants()) do
+            if d:IsA("GuiObject") and d.AbsoluteSize.X > 0 then
+                local name = string.lower(d.Name)
+                local text = ""
+                if d:IsA("TextLabel") or d:IsA("TextButton") then
+                    text = string.lower(d.Text)
                 end
 
-                if moved then
-                    button.Position = UDim2.new(
-                        startPos.X.Scale, startPos.X.Offset + delta.X,
-                        startPos.Y.Scale, startPos.Y.Offset + delta.Y
-                    )
+                local score = 0
+                if name == "slash" then
+                    score = d:IsA("GuiButton") and 4 or 3
+                elseif text == "slash" then
+                    score = 2
+                end
+
+                if score > bestScore then
+                    found, bestScore = d, score
                 end
             end
-        end)
+        end
+
+        if not found then return nil end
+
+        local container = found
+        while container.Parent and container.Parent:IsA("GuiObject") do
+            local size = container.Parent.AbsoluteSize
+            if size.X > 170 or size.Y > 170 then break end
+            container = container.Parent
+        end
+
+        return container
+    end
+
+    -- textos que estan dentro del boton (ahi sale el numero del cooldown)
+    local function buildCooldownLabels()
+        cooldownLabels = {}
+        lastBuild = os.clock()
+
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not playerGui or not slashContainer then return end
+
+        local p, s = slashContainer.AbsolutePosition, slashContainer.AbsoluteSize
+
+        for _, d in ipairs(playerGui:GetDescendants()) do
+            if d:IsA("TextLabel") or d:IsA("TextButton") then
+                local c = d.AbsolutePosition + d.AbsoluteSize / 2
+                if c.X >= p.X and c.X <= p.X + s.X and c.Y >= p.Y and c.Y <= p.Y + s.Y
+                    and string.lower(d.Text) ~= "slash" then
+                    cooldownLabels[#cooldownLabels + 1] = d
+                end
+            end
+        end
+
+        dbg("textos dentro del Slash:", #cooldownLabels)
+    end
+
+    -- segundos de cooldown si hay uno visible (solo cuenta un numero, con "s" opcional)
+    local function cooldownLeft()
+        for _, label in ipairs(cooldownLabels) do
+            if label.Parent and label.Visible and label.TextTransparency < 1 then
+                local text = string.lower((string.gsub(label.Text, "%s", "")))
+                local n = tonumber(string.match(text, "^(%d+%.?%d*)s?$") or "")
+                if n and n > 0 and n <= 120 then
+                    return n
+                end
+            end
+        end
+        return nil
+    end
+
+    local function refreshSlash()
+        lastFind = os.clock()
+
+        local container = findSlashButton()
+        if container and container ~= slashContainer then
+            slashContainer = container
+            buildCooldownLabels()
+            lastCooling = nil
+            warnedMissing = false
+            dbg("boton de Slash encontrado:", container:GetFullName())
+        end
+    end
+
+    -- tocaste o clicaste dentro del boton de Slash
+    local function insideSlash(position)
+        if not slashContainer or not slashContainer.Parent then return false end
+
+        local p, s = slashContainer.AbsolutePosition, slashContainer.AbsoluteSize
+        local pad = 10
+        local inset = GuiService:GetGuiInset().Y
+
+        -- la posicion del input puede venir con o sin el margen superior de Roblox
+        for _, y in ipairs({position.Y, position.Y - inset}) do
+            if position.X >= p.X - pad and position.X <= p.X + s.X + pad
+                and y >= p.Y - pad and y <= p.Y + s.Y + pad then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function poll()
+        local now = os.clock()
+
+        if (not slashContainer or not slashContainer.Parent) and now - lastFind > 1.5 then
+            slashContainer = nil
+            refreshSlash()
+
+            if not slashContainer and not warnedMissing and now - enabledAt > 4 then
+                warnedMissing = true
+                notify("No encontre el boton de Slash. ¿Estas jugando Shedletsky?")
+            end
+        end
+
+        if not slashContainer then return end
+
+        if #cooldownLabels == 0 and now - lastBuild > 3 then
+            buildCooldownLabels()
+        end
+
+        -- el cooldown acaba de aparecer = se uso el Slash (por ejemplo con teclado)
+        local left = cooldownLeft()
+        local cooling = left ~= nil
+
+        if lastCooling == nil then
+            lastCooling = cooling
+        else
+            if cooling and not lastCooling and left >= 3 then
+                triggerLock("cooldown")
+            end
+            lastCooling = cooling
+        end
+    end
+
+    local function onInput(input)
+        if not State.Enabled then return end
+
+        local kind = input.UserInputType
+        if kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1 then return end
+
+        if insideSlash(Vector2.new(input.Position.X, input.Position.Y)) and not cooldownLeft() then
+            triggerLock("boton")
+        end
     end
 
     local function setEnabled(value)
         State.Enabled = value
 
+        if pollConn then
+            pollConn:Disconnect()
+            pollConn = nil
+        end
+        if inputConn then
+            inputConn:Disconnect()
+            inputConn = nil
+        end
+
         if value then
-            createButton()
+            enabledAt = os.clock()
+            warnedMissing = false
+            slashContainer = nil
+            lastCooling = nil
+            refreshSlash()
+
+            pollConn = RunService.Heartbeat:Connect(function()
+                pcall(poll)
+            end)
+            inputConn = UserInputService.InputBegan:Connect(function(input)
+                pcall(onInput, input)
+            end)
         else
             setLocked(false)
-            destroyButton()
         end
     end
 
@@ -305,7 +406,7 @@ local ok, err = pcall(function()
 
     Main:AddToggle("SlashAimlock", {
         Text = "Slash Aimlock",
-        Tooltip = "Shows a floating LOCK button. While locked, your body and camera follow the nearest killer.",
+        Tooltip = "Locks your body and camera on the nearest killer only while you use Slash.",
         Default = false,
         Callback = function(Value)
             setEnabled(Value)
@@ -321,6 +422,27 @@ local ok, err = pcall(function()
         Suffix = " studs",
         Callback = function(Value)
             Config.MaxDistance = Value
+        end,
+    })
+
+    Main:AddSlider("SlashLockTime", {
+        Text = "Lock time",
+        Default = Config.LockTime,
+        Min = 0.5,
+        Max = 3,
+        Rounding = 1,
+        Suffix = " s",
+        Callback = function(Value)
+            Config.LockTime = Value
+        end,
+    })
+
+    Main:AddToggle("SlashDebug", {
+        Text = "Debug",
+        Tooltip = "Prints when Slash is detected to the console.",
+        Default = false,
+        Callback = function(Value)
+            Config.Debug = Value
         end,
     })
 
