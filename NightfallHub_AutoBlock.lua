@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Auto Block v5 (animacion M1 + hitbox + rango)
+-- NIGHTFALL HUB | Auto Block v6 (animacion M1 + hitbox + rango ajustable)
 -- Bloquea al instante cuando:
 --   A) el killer esta dentro del rango y sale un poco de hitbox
 --   B) la hitbox (ahora o ya crecida) llega al rango, este donde este el killer
@@ -25,7 +25,7 @@ local Config = {
     RangeRadius = 3.6,    -- radio de la capsula (studs)
     RangeHeight = 8.5,    -- alto total de la capsula (studs)
     KillerReach = 1.5,    -- cuerpo del killer: cuenta como "dentro" si lo toca
-    M1Window = 7,         -- una animacion que se repite 2 veces en este tiempo (s) cuenta como M1
+    M1Window = 15,        -- una animacion que se repite 2 veces en este tiempo (s) cuenta como M1
     AnimDistance = 12,    -- distancia maxima del killer para bloquear al empezar su animacion
     WatchTime = 0.6,      -- segundos que se vigila cada hitbox
     Guard = 0.15,         -- minimo entre dos pulsaciones de Block
@@ -411,36 +411,24 @@ local ok, err = pcall(function()
     local animConns = {}
     local saveQueued = false
 
-    local M1_FILE = "NightfallHub/AutoBlockM1.json"
+    -- M1 de la partida actual: se reinicia cuando aparece un killer nuevo (siguiente partida)
     local m1Keys = {}
     local playHistory = {}
-    local m1SaveQueued = false
 
-    pcall(function()
-        if isfile and isfile(M1_FILE) then
-            local data = HttpService:JSONDecode(readfile(M1_FILE))
-            for key, value in pairs(data) do
-                if value == true then
-                    m1Keys[key] = true
-                end
+    local function resetKillerM1(killer)
+        local prefix = normalize(killer.Name) .. "|"
+
+        for key in pairs(m1Keys) do
+            if string.sub(key, 1, #prefix) == prefix then
+                m1Keys[key] = nil
             end
         end
-    end)
 
-    local function saveM1()
-        if m1SaveQueued then return end
-        m1SaveQueued = true
-
-        task.delay(3, function()
-            m1SaveQueued = false
-            pcall(function()
-                if not writefile then return end
-                if makefolder and isfolder and not isfolder(LEARN_FOLDER) then
-                    makefolder(LEARN_FOLDER)
-                end
-                writefile(M1_FILE, HttpService:JSONEncode(m1Keys))
-            end)
-        end)
+        for key in pairs(playHistory) do
+            if string.sub(key, 1, #prefix) == prefix then
+                playHistory[key] = nil
+            end
+        end
     end
 
     pcall(function()
@@ -592,7 +580,7 @@ local ok, err = pcall(function()
                 local distance = offset.Magnitude
                 if distance > 0.01 then
                     local facing = killerRoot.CFrame.LookVector:Dot(offset / distance)
-                    shouldBlock = distance <= Config.AnimDistance + margin and facing > 0
+                    shouldBlock = distance <= math.max(Config.AnimDistance, Config.RangeRadius + Config.KillerReach) + margin and facing > 0
                 end
             end
 
@@ -644,7 +632,6 @@ local ok, err = pcall(function()
             if #times >= 2 and not m1Keys[entry.key] then
                 m1Keys[entry.key] = true
                 dbg("M1 detectado:", entry.key)
-                saveM1()
             end
         end
 
@@ -656,6 +643,7 @@ local ok, err = pcall(function()
     local function hookKiller(killer, animator)
         if animConns[animator] then return end
 
+        resetKillerM1(killer)
         animConns[animator] = animator.AnimationPlayed:Connect(function(track)
             pcall(onTrackPlayed, killer, track)
         end)
@@ -864,8 +852,19 @@ local ok, err = pcall(function()
     --==================================================
 
     local espObjects = {}
+    local espConn = nil
+    local espLast = 0
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.RespectCanCollide = true
 
     local function clearESP()
+        if espConn then
+            espConn:Disconnect()
+            espConn = nil
+        end
+
         for _, object in ipairs(espObjects) do
             pcall(function() object:Destroy() end)
         end
@@ -879,6 +878,16 @@ local ok, err = pcall(function()
         return okParent and parent or CoreGui
     end
 
+    -- altura del piso respecto a tu root (el circulo queda un poquito arriba del piso)
+    local function groundOffset(root)
+        rayParams.FilterDescendantsInstances = {LocalPlayer.Character}
+        local result = Workspace:Raycast(root.Position, Vector3.new(0, -10, 0), rayParams)
+        if result then
+            return result.Position.Y - root.Position.Y + 0.2
+        end
+        return -2.8
+    end
+
     local function buildESP()
         clearESP()
         if not State.ESP then return end
@@ -887,34 +896,47 @@ local ok, err = pcall(function()
         if not root then return end
 
         local radius = Config.RangeRadius
-        local seg = halfSegment()
         local parent = espParent()
 
-        local function style(adornment)
+        local function style(adornment, transparency)
             adornment.Adornee = root
             adornment.Color3 = Config.ESPColor
-            adornment.Transparency = Config.ESPTransparency
-            adornment.AlwaysOnTop = true
+            adornment.Transparency = transparency
+            adornment.AlwaysOnTop = false
             adornment.ZIndex = 1
             adornment.Parent = parent
             espObjects[#espObjects + 1] = adornment
         end
 
-        -- capsula = cilindro vertical + dos esferas
-        if seg > 0 then
-            local cylinder = Instance.new("CylinderHandleAdornment")
-            cylinder.Radius = radius
-            cylinder.Height = seg * 2
-            cylinder.CFrame = CFrame.Angles(math.rad(90), 0, 0)
-            style(cylinder)
+        -- disco azul acostado en el piso + borde mas marcado
+        local disc = Instance.new("CylinderHandleAdornment")
+        disc.Radius = radius
+        disc.Height = 0.1
+        style(disc, 0.75)
+
+        local ring = Instance.new("CylinderHandleAdornment")
+        ring.Radius = radius
+        ring.InnerRadius = math.max(radius - 0.3, 0)
+        ring.Height = 0.15
+        style(ring, 0.2)
+
+        local function place()
+            local frame = CFrame.new(0, groundOffset(root), 0) * CFrame.Angles(math.rad(90), 0, 0)
+            disc.CFrame = frame
+            ring.CFrame = frame * CFrame.new(0, 0, -0.04)
         end
 
-        for _, sign in ipairs({1, -1}) do
-            local sphere = Instance.new("SphereHandleAdornment")
-            sphere.Radius = radius
-            sphere.CFrame = CFrame.new(0, sign * seg, 0)
-            style(sphere)
-        end
+        place()
+
+        espConn = RunService.Heartbeat:Connect(function()
+            local now = os.clock()
+            if now - espLast < 0.1 then return end
+            espLast = now
+
+            if root.Parent then
+                pcall(place)
+            end
+        end)
     end
 
     local charConn = LocalPlayer.CharacterAdded:Connect(function(character)
@@ -942,6 +964,20 @@ local ok, err = pcall(function()
         Default = State.ESP,
         Callback = function(Value)
             State.ESP = Value
+            buildESP()
+        end,
+    })
+
+    Main:AddSlider("RangeStuds", {
+        Text = "Range (studs)",
+        Tooltip = "Block range radius. 3.6 matches the real in-game block range.",
+        Default = Config.RangeRadius,
+        Min = 3,
+        Max = 15,
+        Rounding = 1,
+        Suffix = " studs",
+        Callback = function(Value)
+            Config.RangeRadius = Value
             buildESP()
         end,
     })
