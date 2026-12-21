@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB | Slash Aimlock v3 (Shedletsky)
+-- NIGHTFALL HUB | Slash Aimlock v4 (Shedletsky)
 -- Se fija SOLO cuando usas la habilidad Slash: gira tu CUERPO y la CAMARA hacia
 -- el killer mas cercano al mismo tiempo, y se suelta solo despues de un momento.
 -- Detecta el Slash de dos formas:
@@ -355,17 +355,45 @@ local ok, err = pcall(function()
         return false
     end
 
+    local wasPlaying, roundStart = false, 0
+
+    -- en partida = estas vivo, dentro de los survivors y hay un killer en el mapa
+    -- (en el lobby no hay killer; si estas muerto tampoco cuenta)
+    local function inRound()
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return false end
+
+        local playersFolder = Workspace:FindFirstChild("Players")
+        local survivors = playersFolder and playersFolder:FindFirstChild("Survivors")
+        local killers = playersFolder and playersFolder:FindFirstChild("Killers")
+        if not survivors or not killers then return false end
+
+        if not character:IsDescendantOf(survivors) then return false end
+
+        return #killers:GetChildren() > 0
+    end
+
     local function poll()
         local now = os.clock()
+
+        -- cuando empieza una partida nueva, se reinicia el aviso
+        local playing = inRound()
+        if playing and not wasPlaying then
+            roundStart = now
+            warnedMissing = false
+        end
+        wasPlaying = playing
 
         if (not slashContainer or not slashContainer.Parent) and now - lastFind > 1.5 then
             slashContainer = nil
             refreshSlash()
+        end
 
-            if not slashContainer and not warnedMissing and now - enabledAt > 4 then
-                warnedMissing = true
-                notify("No encontre el boton de Slash. ¿Estas jugando Shedletsky?")
-            end
+        -- el aviso solo sale si ya estas en partida, vivo, y llevas unos segundos sin que aparezca el boton
+        if playing and not slashContainer and not warnedMissing and now - roundStart > 6 then
+            warnedMissing = true
+            notify("No encontre el boton de Slash. ¿Estas jugando Shedletsky?")
         end
 
         if not slashContainer then return end
