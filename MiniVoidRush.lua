@@ -32,7 +32,22 @@ local Tab = Window:AddTab("Noli", "crosshair")
         params.FilterType = Enum.RaycastFilterType.Exclude
         params.FilterDescendantsInstances = {LocalPlayer.Character, playersFolder}
         params.RespectCanCollide = true
-        return workspace:Spherecast(from, 1.5, to - from, params) == nil
+        local direction = to - from
+        local flat = Vector3.new(direction.X, 0, direction.Z)
+        if flat.Magnitude < 0.1 then return true end
+        local side = flat.Unit:Cross(Vector3.yAxis) * 2.5
+
+        -- tres carriles (izquierda, centro, derecha) a tres alturas
+        for _, offset in ipairs({Vector3.zero, side, -side}) do
+            for _, height in ipairs({-1.5, 0, 1.5}) do
+                local start = from + offset + Vector3.new(0, height, 0)
+                if workspace:Raycast(start, direction, params) then
+                    return false
+                end
+            end
+        end
+
+        return workspace:Spherecast(from, 2, direction, params) == nil
     end
 
     local function pickTarget(root, ignore)
@@ -83,9 +98,19 @@ local Tab = Window:AddTab("Noli", "crosshair")
         pcall(function() Run:UnbindFromRenderStep(BIND) end)
     end
 
+    local ignoreUntil = 0
+
+    -- vuelve a pulsar Void Rush para cortarlo
+    local function cancel()
+        ignoreUntil = os.clock() + 1
+        stop()
+        press()
+    end
+
     -- apunta al objetivo mientras dura el rush
     local function startRush()
-        if rushing or not enabled or not playingNoli() then return end
+        if rushing or not enabled or not playingNoli()
+            or os.clock() < ignoreUntil then return end
 
         local character = LocalPlayer.Character
         local root = character:FindFirstChild("HumanoidRootPart")
@@ -96,6 +121,7 @@ local Tab = Window:AddTab("Noli", "crosshair")
         local started = os.clock()
         local health = target.Humanoid.Health
         local hit = nil
+        local badSince = nil
 
         Run:BindToRenderStep(BIND, Enum.RenderPriority.Camera.Value + 1, function()
             local elapsed = os.clock() - started
@@ -113,7 +139,13 @@ local Tab = Window:AddTab("Noli", "crosshair")
             -- le pegaste: pasar al siguiente survivor
             if humanoid and chain and not hit and humanoid.Health < health then
                 hit = target
+                -- si no hay otro dentro del rango, va por el mismo
                 local following = pickTarget(root, hit)
+                local same = hit:FindFirstChild("HumanoidRootPart")
+                if not following and humanoid.Health > 0 and same
+                    and (same.Position - root.Position).Magnitude <= range then
+                    following = hit
+                end
                 if not following then return stop() end
                 target = following
                 health = following.Humanoid.Health
@@ -128,6 +160,23 @@ local Tab = Window:AddTab("Noli", "crosshair")
             if not part or not humanoid or humanoid.Health <= 0 then return stop() end
 
             local flat = Vector3.new(part.Position.X, root.Position.Y, part.Position.Z)
+            -- si ya va corriendo y el giro falla o aparece una pared, cancelar
+            local offset = flat - root.Position
+            if speed > 30 and not hit and offset.Magnitude > 8 then
+                local moving = Vector3.new(velocity.X, 0, velocity.Z).Unit
+                if not clearPath(root.Position, part.Position) then
+                    return cancel()
+                end
+                if moving:Dot(offset.Unit) < 0.5 then
+                    badSince = badSince or os.clock()
+                    if os.clock() - badSince > 0.4 then
+                        return cancel()
+                    end
+                else
+                    badSince = nil
+                end
+            end
+
             root.CFrame = CFrame.lookAt(root.Position, flat)
 
             local camera = workspace.CurrentCamera
