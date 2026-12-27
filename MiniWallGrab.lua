@@ -9,7 +9,7 @@ local Window = Library:CreateWindow({Title = "Mini Wall Grab", Footer = "Forsake
 local Tab = Window:AddTab("Stalker", "skull")
 local box = Tab:AddLeftGroupbox("Auto Wall Grab")
 
-local enabled, slam, mode, maxLeaps = false, true, "Nearest", 2
+local enabled, slam, mode, maxLeaps = false, true, "Nearest", 3
 local busy, ignoreUntil = false, 0
 local grabButton, attackButton, hook = nil, nil, nil
 local status = box:AddLabel("Status: off", true)
@@ -56,39 +56,62 @@ local function pickTarget(root)
     return best
 end
 
--- busca una pared o techo que te deje mas cerca del objetivo
-local function findSurface(root, target)
+-- todas las paredes y techos cercanos, de la mejor a la peor
+local function findSurfaces(root, target)
     local params = mapParams()
     local origin = root.Position + Vector3.new(0, 1.5, 0)
-    local best, bestScore = nil, (target.Position - root.Position).Magnitude - 8
+    local forward = workspace.CurrentCamera.CFrame.LookVector
+    local baseYaw = math.atan2(-forward.X, -forward.Z)
+    local list = {}
 
     for yaw = 0, 345, 15 do
-        for _, pitch in ipairs({0, 10, 22, 35, 50, 70}) do
-            local direction = (CFrame.Angles(0, math.rad(yaw), 0)
+        for _, pitch in ipairs({0, 12, 28, 45, 68}) do
+            local direction = (CFrame.Angles(0, baseYaw + math.rad(yaw), 0)
                 * CFrame.Angles(math.rad(pitch), 0, 0)).LookVector
             local hit = workspace:Raycast(origin, direction * 150, params)
 
-            -- normal.Y bajo = pared o techo (no piso)
-            if hit and hit.Normal.Y < 0.3 and hit.Distance > 8 then
-                local score = (hit.Position - target.Position).Magnitude
-                    + hit.Distance * 0.15
-                if score < bestScore then
-                    best, bestScore = hit.Position, score
+            if hit and hit.Normal.Y < 0.3 and hit.Distance > 5 then
+                -- la mas cercana, con preferencia hacia el survivor
+                local score = hit.Distance
+                if target then
+                    score += (hit.Position - target.Position).Magnitude * 0.8
                 end
+                table.insert(list, {point = hit.Position, score = score})
             end
         end
     end
 
-    return best
+    table.sort(list, function(x, y) return x.score < y.score end)
+    return list
+end
+
+-- la misma forma de pulsar que Auto Slash
+local function fireSignal(button, name)
+    local fired = 0
+    pcall(function()
+        local signal = button[name]
+        if getconnections then
+            for _, connection in ipairs(getconnections(signal)) do
+                pcall(connection.Fire, connection)
+                fired += 1
+            end
+        elseif firesignal then
+            firesignal(signal)
+            fired += 1
+        end
+    end)
+    return fired
 end
 
 local function press(button)
     if not button or not button.Parent then return end
-    if firesignal then
-        pcall(firesignal, button.Activated)
-        pcall(firesignal, button.MouseButton1Click)
+    if fireSignal(button, "Activated") > 0 then return end
+    if fireSignal(button, "MouseButton1Click") > 0 then return end
+    if fireSignal(button, "MouseButton1Down") > 0 then
+        fireSignal(button, "MouseButton1Up")
         return
     end
+
     pcall(function()
         local vim = game:GetService("VirtualInputManager")
         local inset = game:GetService("GuiService"):GetGuiInset()
@@ -98,67 +121,136 @@ local function press(button)
     end)
 end
 
--- gira la camara al punto y ataca
-local function aimAndAttack(point)
-    local name = "NightfallWallGrab"
-    RunService:BindToRenderStep(name, Enum.RenderPriority.Camera.Value + 1, function()
+local AIM = "NightfallWallGrab"
+
+local function aim(point)
+    pcall(function() RunService:UnbindFromRenderStep(AIM) end)
+    RunService:BindToRenderStep(AIM, Enum.RenderPriority.Camera.Value + 1, function()
         local camera = workspace.CurrentCamera
         camera.CFrame = CFrame.lookAt(camera.CFrame.Position, point)
     end)
-    task.wait(0.12)
-    press(attackButton)
-    task.wait(0.15)
-    RunService:UnbindFromRenderStep(name)
 end
 
--- espera a que termine el salto
-local function waitLanding(root)
-    task.wait(0.25)
-    local started = os.clock()
-    while enabled and root.Parent and os.clock() - started < 2
-        and root.AssemblyLinearVelocity.Magnitude > 4 do
-        task.wait(0.05)
-    end
+local function release()
+    pcall(function() RunService:UnbindFromRenderStep(AIM) end)
 end
+
+-- el rayo de la habilidad: verde = se puede trepar
+local function findBeams()
+    local beams = {}
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    for _, object in ipairs(workspace:GetDescendants()) do
+        if object:IsA("Beam") and object.Enabled and root then
+            local start = object.Attachment0
+            if object:IsDescendantOf(character)
+                or object:IsDescendantOf(workspace.CurrentCamera)
+                or (start and (start.WorldPosition - root.Position).Magnitude < 8) then
+                table.insert(beams, object)
+            end
+        end
+    end
+    return beams
+end
+
+-- "green", "other" o nil si no se ve ningun rayo
+local function beamState(beams)
+    local state = nil
+    for _, beam in ipairs(beams) do
+        if beam.Parent and beam.Enabled then
+            local color = beam.Color.Keypoints[1].Value
+            if color.G > 0.55 and color.R < 0.6 and color.B < 0.7 then
+                return "green"
+            end
+            state = "other"
+        end
+    end
+    return state
+end
+
+local session = 0
 
 local function run()
     local root = myRoot()
     if busy or not enabled or not root or os.clock() < ignoreUntil then return end
     busy = true
+    session += 1
+    local mine = session
+
+    local function alive()
+        return enabled and session == mine and root.Parent
+    end
 
     local ok, problem = pcall(function()
-        task.wait(0.3)
+        task.wait(0.1)
+        local beams = findBeams()
+
         for leap = 1, maxLeaps do
+            if not alive() then return end
             local target = pickTarget(root)
-            if not target or not enabled then return say("no survivor") end
 
-            local offset = target.Position - root.Position
-            local flat = Vector3.new(offset.X, 0, offset.Z).Magnitude
-
-            -- ya arriba y cerca: Ground Slam
-            if leap > 1 and slam and flat < 45 then break end
-
-            local point = findSurface(root, target)
-            if not point then
-                if leap == 1 then return say("no wall gets you closer") end
-                break
+            if leap > 1 and slam and target then
+                local offset = target.Position - root.Position
+                if Vector3.new(offset.X, 0, offset.Z).Magnitude < 30 then break end
             end
 
+            local surfaces = findSurfaces(root, target)
+            if not surfaces[1] then return say("no wall in range") end
+
+            -- probar las mejores hasta que el rayo salga verde
+            local chosen = false
+            for i = 1, math.min(#surfaces, 10) do
+                if not alive() then return end
+                aim(surfaces[i].point)
+                RunService.RenderStepped:Wait()
+                RunService.RenderStepped:Wait()
+                if beamState(beams) ~= "other" then
+                    chosen = true
+                    break
+                end
+            end
+            if not chosen then return say("no green wall") end
+
             say("leap " .. leap)
-            aimAndAttack(point)
-            waitLanding(root)
+            press(attackButton)
+            task.wait(0.1)
+            release()
+
+            -- esperar a despegar y aterrizar
+            local started = os.clock()
+            task.wait(0.2)
+            while alive() and os.clock() - started < 1.5
+                and root.AssemblyLinearVelocity.Magnitude > 4 do
+                task.wait()
+            end
         end
 
         local target = pickTarget(root)
-        if slam and enabled and target then
+        if slam and alive() and target
+            and (target.Position - root.Position).Magnitude < 90 then
             say("ground slam")
-            aimAndAttack(target.Position - Vector3.new(0, 3, 0))
+            aim(target.Position - Vector3.new(0, 3, 0))
+            RunService.RenderStepped:Wait()
+            RunService.RenderStepped:Wait()
+            press(attackButton)
+            task.wait(0.1)
         end
     end)
 
+    release()
     if not ok then say("error: " .. tostring(problem)) end
-    ignoreUntil = os.clock() + 1
+    ignoreUntil = os.clock() + 0.5
     busy = false
+end
+
+-- segundo toque en Wall Grab = soltarse, asi que se detiene
+local function onGrabTap()
+    if busy then
+        session += 1
+        ignoreUntil = os.clock() + 1.5
+    else
+        task.spawn(run)
+    end
 end
 
 local function findButton(word)
@@ -188,7 +280,7 @@ local function refresh()
             hook = grabButton.InputBegan:Connect(function(input)
                 if input.UserInputType == Enum.UserInputType.Touch
                     or input.UserInputType == Enum.UserInputType.MouseButton1 then
-                    run()
+                    onGrabTap()
                 end
             end)
         end
@@ -229,7 +321,7 @@ box:AddDropdown("WallTarget", {
 })
 
 box:AddSlider("WallLeaps", {
-    Text = "Max Leaps", Default = 2, Min = 1, Max = 4, Rounding = 0,
+    Text = "Max Leaps", Default = 3, Min = 1, Max = 6, Rounding = 0,
     Callback = function(Value) maxLeaps = Value end,
 })
 
