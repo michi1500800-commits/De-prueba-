@@ -1,7 +1,10 @@
 -- MINI AUTO RAGING PACE v2 (prueba aparte para Slasher)
--- Ya no se activa por distancia: se activa cuando un survivor usa su habilidad
---   Shedletsky: Slash | Guest 1337: parry (Punch) | Two Time: Backstab
---   Jane Doe: Hatchet | Chance: One Shot (desde lejos)
+-- Se activa cuando un survivor usa su habilidad (no por distancia).
+-- Las animaciones de Forsaken se llaman todas "Animation", asi que se
+-- detectan por ID (capturados en partida) y, para skins nuevas, por duracion.
+--   Shedletsky: Slash | Guest 1337: Charge, Punch, Parry | Two Time: Backstab
+--   Jane Doe: Crystal, Hatchet | Chance: One Shot | Dusekkar: Plasma Ray
+--   Veeronica: Skateboard
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
@@ -12,45 +15,74 @@ local Window = Library:CreateWindow({Title = "Mini Raging Pace", Footer = "Forsa
 local Tab = Window:AddTab("Slasher", "skull")
 local box = Tab:AddLeftGroupbox("Auto Raging Pace")
 local triggerBox = Tab:AddRightGroupbox("Triggers")
+local farBox = Tab:AddRightGroupbox("From far")
 local status = box:AddLabel("Status: off", true)
 
 local enabled = false
 local connection = nil
 local button, lastPress = nil, 0
 local meleeRange, farRange = 40, 200
-local extraWords = {}
+local extraIds = {}
+local durationMatch = true
 local trackState = setmetatable({}, {__mode = "k"})
 local lastText, holdUntil = "", 0
 
--- habilidades que activan Raging Pace. "far" = se activa desde lejos.
--- words = palabras del nombre de la animacion; ids = IDs exactos (opcional).
+local function idSet(list)
+    local set = {}
+
+    for _, number in ipairs(list) do
+        set["rbxassetid://" .. number] = true
+    end
+
+    return set
+end
+
+-- habilidades que activan Raging Pace (IDs sacados de tus capturas).
+--   far = se activa desde lejos (Far range) | ranges = duraciones en segundos
+--   que sirven para detectar skins nuevas aunque su ID sea otro.
 local Triggers = {
     shedletsky = {
         name = "Shedletsky Slash", enabled = true, far = false,
-        words = {"slash"}, ids = {},
+        ids = idSet({"116618003477002", "129350172653792"}),
+        ranges = {{0.95, 1.25}},
     },
     guest1337 = {
-        name = "Guest 1337 Parry", enabled = true, far = false,
-        words = {"punch", "parry"}, ids = {},
+        name = "Guest 1337 Charge/Punch/Parry", enabled = true, far = false,
+        ids = idSet({"72722244508749", "87259391926321"}),
+        ranges = {{0.85, 1.0}, {1.4, 1.55}},
     },
     twotime = {
         name = "Two Time Backstab", enabled = true, far = false,
-        words = {"backstab", "stab"}, ids = {},
+        ids = idSet({"100725497418533"}),
+        ranges = {{1.1, 1.25}},
     },
     janedoe = {
-        name = "Jane Doe Hatchet", enabled = true, far = false,
-        words = {"hatchet", "axe"}, ids = {},
+        name = "Jane Doe Crystal/Hatchet", enabled = true, far = false,
+        ids = idSet({"111918351126361", "106527725058030", "139929602101552"}),
+        ranges = {{0.9, 1.05}, {1.5, 1.6}, {4.6, 4.75}},
     },
     chance = {
         name = "Chance One Shot", enabled = true, far = true,
-        words = {"oneshot", "one shot", "one_shot"},
-        ids = {["rbxassetid://76649505662612"] = true},
+        ids = idSet({"76649505662612", "133491532453922", "90499469533503"}),
         -- el One Shot dura entre estos segundos (Coin Flip y Hat Fix duran menos)
-        minLength = 0.8, maxLength = 1.1,
+        ranges = {{0.8, 1.1}},
+    },
+    dusekkar = {
+        name = "Dusekkar Plasma Ray", enabled = true, far = true,
+        ids = idSet({"77894750279891"}),
+        ranges = {{1.9, 2.05}},
+    },
+    veeronica = {
+        name = "Veeronica Skateboard", enabled = true, far = false,
+        ids = idSet({"97256863558942", "126661781025394"}),
+        ranges = {{0.85, 0.95}, {0.45, 0.55}},
     },
 }
 
-local Order = {"shedletsky", "guest1337", "twotime", "janedoe", "chance"}
+local Order = {
+    "shedletsky", "guest1337", "twotime", "janedoe",
+    "chance", "dusekkar", "veeronica",
+}
 
 -- mensaje de estado; "hold" = segundos que no lo pisa otro mensaje
 local function say(text, hold)
@@ -168,31 +200,22 @@ local function isActionTrack(track)
         and priority ~= Enum.AnimationPriority.Movement
 end
 
--- true si la animacion es la habilidad de ese survivor
+-- true si la animacion es una habilidad de ese survivor
 local function matches(def, track)
     local animation = track.Animation
+    local id = animation and animation.AnimationId
 
-    if animation and def.ids[animation.AnimationId] then
+    if id and (def.ids[id] or extraIds[id]) then
         return true
     end
 
-    local text = string.lower((animation and animation.Name or "") .. " " .. track.Name)
-
-    for _, word in ipairs(def.words) do
-        if string.find(text, word, 1, true) then
-            return true
+    -- skins nuevas: otro ID pero la misma duracion
+    if durationMatch and track.Length > 0 then
+        for _, range in ipairs(def.ranges) do
+            if track.Length >= range[1] and track.Length <= range[2] then
+                return true
+            end
         end
-    end
-
-    for _, word in ipairs(extraWords) do
-        if string.find(text, word, 1, true) then
-            return true
-        end
-    end
-
-    if def.minLength and track.Length >= def.minLength
-        and track.Length <= def.maxLength then
-        return true
     end
 
     return false
@@ -381,7 +404,7 @@ end
 
 box:AddToggle("AutoRagingPace", {
     Text = "Auto Raging Pace",
-    Tooltip = "Usa Raging Pace cuando un survivor usa su habilidad (Slash, parry, Backstab, Hatchet, One Shot).",
+    Tooltip = "Usa Raging Pace cuando un survivor usa su habilidad.",
     Default = false,
     Callback = function(Value)
         enabled = Value
@@ -408,32 +431,35 @@ box:AddToggle("AutoRagingPace", {
 box:AddSlider("MeleeRange", {
     Text = "Ability range", Default = 40, Min = 10, Max = 100,
     Rounding = 0, Suffix = " studs",
-    Tooltip = "Slash, parry, Backstab y Hatchet solo activan dentro de esta distancia.",
+    Tooltip = "Las habilidades cuerpo a cuerpo solo activan dentro de esta distancia.",
     Callback = function(Value) meleeRange = Value end,
 })
 
 box:AddSlider("FarRange", {
-    Text = "One Shot range", Default = 200, Min = 50, Max = 300,
+    Text = "Far range", Default = 200, Min = 50, Max = 300,
     Rounding = 0, Suffix = " studs",
-    Tooltip = "El One Shot de Chance activa desde lejos.",
+    Tooltip = "Las habilidades marcadas en From far (One Shot, Plasma Ray...) activan hasta esta distancia.",
     Callback = function(Value) farRange = Value end,
 })
 
-box:AddInput("ExtraWords", {
-    Text = "Extra animation words",
+box:AddToggle("DurationMatch", {
+    Text = "Match by duration (skins)",
+    Default = true,
+    Tooltip = "Tambien activa con animaciones de la misma duracion que las capturadas (skins con otro ID). Apagalo si activa de mas.",
+    Callback = function(Value) durationMatch = Value end,
+})
+
+box:AddInput("ExtraIds", {
+    Text = "Extra animation IDs",
     Default = "",
-    Placeholder = "ej: swing, throw",
+    Placeholder = "ej: 123456789, 987654321",
     Finished = true,
-    Tooltip = "Palabras separadas por coma. Si la animacion de un survivor las contiene, tambien activa.",
+    Tooltip = "IDs separados por coma (solo los numeros). Esa animacion activa en cualquier survivor de la lista.",
     Callback = function(Value)
-        extraWords = {}
+        extraIds = {}
 
-        for word in string.gmatch(string.lower(Value or ""), "[^,]+") do
-            word = string.match(word, "^%s*(.-)%s*$")
-
-            if word ~= "" then
-                extraWords[#extraWords + 1] = word
-            end
+        for number in string.gmatch(Value or "", "%d+") do
+            extraIds["rbxassetid://" .. number] = true
         end
     end,
 })
@@ -453,6 +479,14 @@ for _, id in ipairs(Order) do
         Default = def.enabled,
         Callback = function(Value)
             def.enabled = Value
+        end,
+    })
+
+    farBox:AddToggle("Far_" .. id, {
+        Text = def.name,
+        Default = def.far,
+        Callback = function(Value)
+            def.far = Value
         end,
     })
 end
