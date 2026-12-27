@@ -9,7 +9,7 @@ local Window = Library:CreateWindow({Title = "Mini Wall Grab", Footer = "Forsake
 local Tab = Window:AddTab("Stalker", "skull")
 local box = Tab:AddLeftGroupbox("Auto Wall Grab")
 
-local enabled, slam, mode, maxLeaps = false, true, "Nearest", 10
+local enabled, slam, mode = false, true, "Nearest"
 local busy, ignoreUntil = false, 0
 local grabButton, attackButton, hook = nil, nil, nil
 local status = box:AddLabel("Status: off", true)
@@ -56,30 +56,57 @@ local function pickTarget(root)
     return best
 end
 
--- todas las paredes y techos cercanos, de la mejor a la peor
-local function findSurfaces(root, target)
+-- rayo que ignora paredes invisibles
+local function cast(origin, direction)
     local params = mapParams()
+    local ignore = params.FilterDescendantsInstances
+    for _ = 1, 6 do
+        local hit = workspace:Raycast(origin, direction, params)
+        if not hit then return nil end
+        local part = hit.Instance
+        if part:IsA("Terrain") or part.Transparency < 0.9 then
+            return hit
+        end
+        -- invisible: es un limite del mapa, no se usa
+        return nil
+    end
+end
+
+local function nearSpot(point, spots, radius)
+    for _, spot in ipairs(spots) do
+        if (point - spot).Magnitude < radius then return true end
+    end
+    return false
+end
+
+-- la mejor pared de CADA direccion (36), ordenadas por cercania al survivor
+local function findSurfaces(root, target, visited)
     local origin = root.Position + Vector3.new(0, 1.5, 0)
-    local forward = workspace.CurrentCamera.CFrame.LookVector
-    local baseYaw = math.atan2(-forward.X, -forward.Z)
+    local now = target and (target.Position - root.Position).Magnitude or 0
     local list = {}
 
     for yaw = 0, 350, 10 do
-        for _, pitch in ipairs({-10, -4, 0, 5, 11, 18, 30}) do
-            local direction = (CFrame.Angles(0, baseYaw + math.rad(yaw), 0)
+        local best = nil
+        for _, pitch in ipairs({-8, 0, 8, 18, 30, 45, 58}) do
+            local direction = (CFrame.Angles(0, math.rad(yaw), 0)
                 * CFrame.Angles(math.rad(pitch), 0, 0)).LookVector
-            local hit = workspace:Raycast(origin, direction * 150, params)
+            local hit = cast(origin, direction * 150)
 
-            if hit and hit.Normal.Y < 0.3 and hit.Distance > 5 then
-                -- la mas cercana; entre mas alta, peor
-                local height = math.max(0, hit.Position.Y - root.Position.Y - 8)
-                local score = hit.Distance + height * 2
+            if hit and hit.Normal.Y < 0.3 and hit.Distance > 6
+                and not nearSpot(hit.Position, visited, 14) then
+                local score = hit.Distance * 0.2
                 if target then
-                    score += (hit.Position - target.Position).Magnitude * 0.8
+                    local after = (hit.Position - target.Position).Magnitude
+                    score += after + (after < now - 6 and 0 or 200)
+                else
+                    score = hit.Distance
                 end
-                table.insert(list, {point = hit.Position, score = score})
+                if not best or score < best.score then
+                    best = {point = hit.Position, score = score}
+                end
             end
         end
+        if best then table.insert(list, best) end
     end
 
     table.sort(list, function(x, y) return x.score < y.score end)
@@ -139,37 +166,72 @@ local function release()
     pcall(function() RunService:UnbindFromRenderStep(AIM) end)
 end
 
--- el rayo de la habilidad: verde = se puede trepar
-local function findBeams()
-    local beams = {}
-    local character = LocalPlayer.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-    for _, object in ipairs(workspace:GetDescendants()) do
-        if object:IsA("Beam") and object.Enabled and root then
-            local start = object.Attachment0
-            if object:IsDescendantOf(character)
-                or object:IsDescendantOf(workspace.CurrentCamera)
-                or (start and (start.WorldPosition - root.Position).Magnitude < 8) then
-                table.insert(beams, object)
-            end
-        end
+-- APRENDER EL RAYO ----------------------------------------
+local samples, indicator = {}, nil
+
+local function readColor(object)
+    if not object.Parent then return nil end
+    if object:IsA("Beam") then
+        return object.Enabled and object.Color.Keypoints[1].Value or nil
+    elseif object:IsA("BasePart") then
+        return object.Transparency < 1 and object.Color or nil
+    elseif object:IsA("Highlight") then
+        return object.Enabled and object.FillColor or nil
     end
-    return beams
+    return nil
 end
 
--- "green", "other" o nil si no se ve ningun rayo
-local function beamState(beams)
-    local state = nil
-    for _, beam in ipairs(beams) do
-        if beam.Parent and beam.Enabled then
-            local color = beam.Color.Keypoints[1].Value
-            if color.G > 0.55 and color.R < 0.6 and color.B < 0.7 then
-                return "green"
-            end
-            state = "other"
+-- todo lo que podria ser el indicador de la habilidad
+local function snapshot()
+    local found = {}
+    local character = LocalPlayer.Character
+    for _, object in ipairs(workspace:GetDescendants()) do
+        if object:IsA("Beam") or object:IsA("Highlight")
+            or (object:IsA("BasePart") and (object:IsDescendantOf(workspace.CurrentCamera)
+                or (character and object:IsDescendantOf(character)))) then
+            local color = readColor(object)
+            if color then found[object:GetFullName()] = {object = object, color = color} end
         end
     end
-    return state
+    return found
+end
+
+local function gap(a, b)
+    return math.abs(a.R - b.R) + math.abs(a.G - b.G) + math.abs(a.B - b.B)
+end
+
+-- el indicador es lo que MAS cambia de color entre verde y amarillo
+local function learn()
+    if not samples.green or not samples.yellow then return end
+    local bestGap = 0.25
+    indicator = nil
+    for name, green in pairs(samples.green) do
+        local yellow = samples.yellow[name]
+        if yellow and gap(green.color, yellow.color) > bestGap then
+            bestGap = gap(green.color, yellow.color)
+            indicator = {name = name, object = green.object,
+                green = green.color, yellow = yellow.color}
+        end
+    end
+    say(indicator and ("learned: " .. indicator.name)
+        or "could not learn, save both again")
+end
+
+local function findIndicator()
+    if not indicator then return nil end
+    if indicator.object and indicator.object.Parent then return indicator.object end
+    local found = snapshot()[indicator.name]
+    indicator.object = found and found.object
+    return indicator.object
+end
+
+-- "green", "other" o "none"
+local function beamState()
+    local object = findIndicator()
+    local color = object and readColor(object)
+    if not color then return "none" end
+    if gap(color, indicator.green) < 0.2 then return "green" end
+    return "other"
 end
 
 local session = 0
@@ -177,6 +239,9 @@ local session = 0
 local function run()
     local root = myRoot()
     if busy or not enabled or not root or os.clock() < ignoreUntil then return end
+    if not indicator then
+        return say("first save GREEN and YELLOW")
+    end
     busy = true
     session += 1
     local mine = session
@@ -186,67 +251,69 @@ local function run()
     end
 
     local ok, problem = pcall(function()
-        task.wait(0.1)
-        local beams = findBeams()
+        task.wait(0.15)
+        indicator.object = nil
+        local visited, leaps, lastSeen = {}, 0, os.clock()
 
-        local leap, lastPoint, lastProgress = 0, nil, os.clock()
-
-        -- sigue hasta llegar al limite, tocar Wall Grab otra vez o 4s sin verde
-        while alive() and leap < maxLeaps and os.clock() - lastProgress < 4 do
+        -- sin limite: para al tocar Wall Grab o si el rayo desaparece 5s
+        while alive() and os.clock() - lastSeen < 5 do
             local target = pickTarget(root)
 
-            if leap > 0 and slam and target
+            if leaps > 0 and slam and target
                 and (target.Position - root.Position).Magnitude < 25 then
+                say("ground slam")
+                aim(target.Position - Vector3.new(0, 3, 0))
+                task.wait(0.15)
+                press(attackButton)
+                task.wait(0.1)
                 break
             end
 
-            local chosen, tried = nil, 0
-            for _, surface in ipairs(findSurfaces(root, target)) do
-                if not alive() or tried >= 14 then break end
-                -- no repetir el mismo punto
-                if not lastPoint or (surface.point - lastPoint).Magnitude > 10 then
-                    tried += 1
-                    aim(surface.point)
-                    for _ = 1, 3 do RunService.RenderStepped:Wait() end
-                    if beamState(beams) ~= "other" then
-                        chosen = surface.point
+            local surfaces = findSurfaces(root, target, visited)
+            local jumped = false
+
+            for _, surface in ipairs(surfaces) do
+                if not alive() or os.clock() - lastSeen >= 5 then break end
+                aim(surface.point)
+                task.wait(0.14)
+                local state = beamState()
+                if state ~= "none" then lastSeen = os.clock() end
+
+                -- verde dos veces seguidas: saltar ya
+                if state == "green" then
+                    task.wait(0.04)
+                    if beamState() == "green" then
+                        local before = root.Position
+                        press(attackButton)
+                        task.wait(0.1)
+                        release()
+
+                        local started = os.clock()
+                        task.wait(0.2)
+                        while alive() and os.clock() - started < 1.8
+                            and root.AssemblyLinearVelocity.Magnitude > 4 do
+                            task.wait()
+                        end
+
+                        table.insert(visited, surface.point)
+                        if #visited > 8 then table.remove(visited, 1) end
+                        if (root.Position - before).Magnitude > 5 then
+                            leaps += 1
+                            say("leap " .. leaps)
+                        end
+                        lastSeen = os.clock()
+                        jumped = true
                         break
                     end
                 end
             end
 
-            if chosen then
-                leap += 1
-                lastPoint = chosen
-                say("leap " .. leap)
-                press(attackButton)
+            if not jumped then
+                -- nada nuevo: olvidar los puntos visitados
+                release()
+                table.clear(visited)
                 task.wait(0.1)
-                release()
-
-                local started = os.clock()
-                task.wait(0.2)
-                while alive() and os.clock() - started < 1.5
-                    and root.AssemblyLinearVelocity.Magnitude > 4 do
-                    task.wait()
-                end
-                lastProgress = os.clock()
-            else
-                release()
-                say("searching green wall...")
-                lastPoint = nil
-                task.wait(0.15)
             end
-        end
-
-        local target = pickTarget(root)
-        if slam and alive() and target
-            and (target.Position - root.Position).Magnitude < 90 then
-            say("ground slam")
-            aim(target.Position - Vector3.new(0, 3, 0))
-            RunService.RenderStepped:Wait()
-            RunService.RenderStepped:Wait()
-            press(attackButton)
-            task.wait(0.1)
         end
     end)
 
@@ -302,9 +369,10 @@ local function refresh()
         attackButton = findButton("slash")
     end
 
-    if not busy and os.clock() > ignoreUntil then
+    if not busy and os.clock() > ignoreUntil and (indicator or not (samples.green or samples.yellow)) then
         say(not grabButton and "Wall Grab button not found"
             or not attackButton and "Slash button not found"
+            or not indicator and "save GREEN and YELLOW first"
             or "ready, tap Wall Grab")
     end
 end
@@ -333,10 +401,18 @@ box:AddDropdown("WallTarget", {
     Callback = function(Value) mode = Value end,
 })
 
-box:AddSlider("WallLeaps", {
-    Text = "Max Leaps", Default = 10, Min = 1, Max = 25, Rounding = 0,
-    Callback = function(Value) maxLeaps = Value end,
-})
+local function save(kind)
+    say("aim at a " .. string.upper(kind) .. " spot, saving in 5s")
+    task.spawn(function()
+        task.wait(5)
+        samples[kind] = snapshot()
+        say(kind .. " saved")
+        learn()
+    end)
+end
+
+box:AddButton("1. Save GREEN color", function() save("green") end)
+box:AddButton("2. Save YELLOW color", function() save("yellow") end)
 
 box:AddToggle("WallSlam", {
     Text = "Auto Ground Slam", Default = true,
