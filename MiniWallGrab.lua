@@ -5,7 +5,7 @@ local LocalPlayer = Players.LocalPlayer
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
-local Window = Library:CreateWindow({Title = "Mini Wall Grab", Footer = "v2"})
+local Window = Library:CreateWindow({Title = "Mini Wall Grab", Footer = "v3"})
 local Tab = Window:AddTab("Stalker", "skull")
 local box = Tab:AddLeftGroupbox("Auto Wall Grab")
 
@@ -216,7 +216,31 @@ local function run()
         if not jumpButton then return say("Jump button not found") end
         findCross()
 
-        local visited, lastSeen, turn = {}, os.clock(), 0
+        local visited, lastSeen, stuck = {}, os.clock(), 0
+
+        -- distancia sin contar la altura
+        local function flatDistance(a, b)
+            return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+        end
+
+        -- donde pega de verdad la mira del centro
+        local function aimedPoint()
+            local camera = workspace.CurrentCamera
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = {LocalPlayer.Character}
+            local hit = workspace:Raycast(camera.CFrame.Position,
+                camera.CFrame.LookVector * 400, params)
+            return hit and hit.Position
+        end
+
+        -- true si saltar ahi te acerca al survivor
+        local function closer(point)
+            local target = pickTarget(root)
+            if not target or not point then return false end
+            return flatDistance(point, target.Position)
+                < flatDistance(root.Position, target.Position) - 6
+        end
 
         -- apunta, lee la mira y salta si esta en verde
         local function try(point, slamming)
@@ -234,6 +258,11 @@ local function run()
                 return false
             end
 
+            -- no saltar a lo loco: solo si acerca (o para salir de un atasco)
+            if not slamming and stuck < 2 and not closer(aimedPoint()) then
+                return false
+            end
+
             press(jumpButton)
             task.wait(0.1)
             release()
@@ -247,13 +276,17 @@ local function run()
             return true
         end
 
-        -- sigue hasta tocar Wall Grab otra vez o 6s sin ver la mira
+        -- persigue hasta llegar, tocar Wall Grab otra vez o 6s sin mira
         while alive() and os.clock() - lastSeen < 6 do
             local target = pickTarget(root)
+            if not target then return say("no survivor") end
 
-            if slam and target and #visited > 0
-                and (target.Position - root.Position).Magnitude < 25
-                and try(target.Position - Vector3.new(0, 3, 0), true) then
+            -- ya llegaste: Ground Slam y se acabo
+            if flatDistance(root.Position, target.Position) < 35 then
+                if slam then
+                    try(target.Position - Vector3.new(0, 3, 0), true)
+                end
+                say("arrived")
                 break
             end
 
@@ -269,20 +302,30 @@ local function run()
                 end
             end
 
-            -- nada verde: gira la camara buscando, a varias alturas
+            -- gira empezando hacia el survivor y abriendo a los lados
             if not jumped then
-                for step = 1, 12 do
-                    if not alive() then break end
-                    turn += 30
-                    local height = ({0, 20, 45})[step % 3 + 1]
-                    local look = (CFrame.Angles(0, math.rad(turn), 0)
-                        * CFrame.Angles(math.rad(height), 0, 0)).LookVector
-                    if try(root.Position + look * 60) then
-                        jumped = true
-                        break
+                local offset = target.Position - root.Position
+                local base = math.atan2(-offset.X, -offset.Z)
+                for _, turn in ipairs({0, 20, -20, 40, -40, 65, -65, 90, -90}) do
+                    for _, height in ipairs({8, 30, 50}) do
+                        if jumped or not alive() then break end
+                        local look = (CFrame.Angles(0, base + math.rad(turn), 0)
+                            * CFrame.Angles(math.rad(height), 0, 0)).LookVector
+                        jumped = try(root.Position + look * 60)
                     end
+                    if jumped or not alive() then break end
                 end
-                if not jumped then table.clear(visited) end
+            end
+
+            if jumped then
+                stuck = 0
+            else
+                stuck += 1
+                table.clear(visited)
+                if stuck > 3 then
+                    say("no way to get closer")
+                    break
+                end
             end
         end
     end)
