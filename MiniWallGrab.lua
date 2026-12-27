@@ -9,7 +9,7 @@ local Window = Library:CreateWindow({Title = "Mini Wall Grab", Footer = "Forsake
 local Tab = Window:AddTab("Stalker", "skull")
 local box = Tab:AddLeftGroupbox("Auto Wall Grab")
 
-local enabled, slam, mode, maxLeaps = false, true, "Nearest", 3
+local enabled, slam, mode, maxLeaps = false, true, "Nearest", 10
 local busy, ignoreUntil = false, 0
 local grabButton, attackButton, hook = nil, nil, nil
 local status = box:AddLabel("Status: off", true)
@@ -64,15 +64,16 @@ local function findSurfaces(root, target)
     local baseYaw = math.atan2(-forward.X, -forward.Z)
     local list = {}
 
-    for yaw = 0, 345, 15 do
-        for _, pitch in ipairs({0, 12, 28, 45, 68}) do
+    for yaw = 0, 350, 10 do
+        for _, pitch in ipairs({-10, -4, 0, 5, 11, 18, 30}) do
             local direction = (CFrame.Angles(0, baseYaw + math.rad(yaw), 0)
                 * CFrame.Angles(math.rad(pitch), 0, 0)).LookVector
             local hit = workspace:Raycast(origin, direction * 150, params)
 
             if hit and hit.Normal.Y < 0.3 and hit.Distance > 5 then
-                -- la mas cercana, con preferencia hacia el survivor
-                local score = hit.Distance
+                -- la mas cercana; entre mas alta, peor
+                local height = math.max(0, hit.Position.Y - root.Position.Y - 8)
+                local score = hit.Distance + height * 2
                 if target then
                     score += (hit.Position - target.Position).Magnitude * 0.8
                 end
@@ -127,7 +128,10 @@ local function aim(point)
     pcall(function() RunService:UnbindFromRenderStep(AIM) end)
     RunService:BindToRenderStep(AIM, Enum.RenderPriority.Camera.Value + 1, function()
         local camera = workspace.CurrentCamera
-        camera.CFrame = CFrame.lookAt(camera.CFrame.Position, point)
+        local focus = camera.Focus.Position
+        local distance = (camera.CFrame.Position - focus).Magnitude
+        local direction = (point - focus).Unit
+        camera.CFrame = CFrame.lookAt(focus - direction * distance, point)
     end)
 end
 
@@ -185,43 +189,52 @@ local function run()
         task.wait(0.1)
         local beams = findBeams()
 
-        for leap = 1, maxLeaps do
-            if not alive() then return end
+        local leap, lastPoint, lastProgress = 0, nil, os.clock()
+
+        -- sigue hasta llegar al limite, tocar Wall Grab otra vez o 4s sin verde
+        while alive() and leap < maxLeaps and os.clock() - lastProgress < 4 do
             local target = pickTarget(root)
 
-            if leap > 1 and slam and target then
-                local offset = target.Position - root.Position
-                if Vector3.new(offset.X, 0, offset.Z).Magnitude < 30 then break end
+            if leap > 0 and slam and target
+                and (target.Position - root.Position).Magnitude < 25 then
+                break
             end
 
-            local surfaces = findSurfaces(root, target)
-            if not surfaces[1] then return say("no wall in range") end
-
-            -- probar las mejores hasta que el rayo salga verde
-            local chosen = false
-            for i = 1, math.min(#surfaces, 10) do
-                if not alive() then return end
-                aim(surfaces[i].point)
-                RunService.RenderStepped:Wait()
-                RunService.RenderStepped:Wait()
-                if beamState(beams) ~= "other" then
-                    chosen = true
-                    break
+            local chosen, tried = nil, 0
+            for _, surface in ipairs(findSurfaces(root, target)) do
+                if not alive() or tried >= 14 then break end
+                -- no repetir el mismo punto
+                if not lastPoint or (surface.point - lastPoint).Magnitude > 10 then
+                    tried += 1
+                    aim(surface.point)
+                    for _ = 1, 3 do RunService.RenderStepped:Wait() end
+                    if beamState(beams) ~= "other" then
+                        chosen = surface.point
+                        break
+                    end
                 end
             end
-            if not chosen then return say("no green wall") end
 
-            say("leap " .. leap)
-            press(attackButton)
-            task.wait(0.1)
-            release()
+            if chosen then
+                leap += 1
+                lastPoint = chosen
+                say("leap " .. leap)
+                press(attackButton)
+                task.wait(0.1)
+                release()
 
-            -- esperar a despegar y aterrizar
-            local started = os.clock()
-            task.wait(0.2)
-            while alive() and os.clock() - started < 1.5
-                and root.AssemblyLinearVelocity.Magnitude > 4 do
-                task.wait()
+                local started = os.clock()
+                task.wait(0.2)
+                while alive() and os.clock() - started < 1.5
+                    and root.AssemblyLinearVelocity.Magnitude > 4 do
+                    task.wait()
+                end
+                lastProgress = os.clock()
+            else
+                release()
+                say("searching green wall...")
+                lastPoint = nil
+                task.wait(0.15)
             end
         end
 
@@ -321,7 +334,7 @@ box:AddDropdown("WallTarget", {
 })
 
 box:AddSlider("WallLeaps", {
-    Text = "Max Leaps", Default = 3, Min = 1, Max = 6, Rounding = 0,
+    Text = "Max Leaps", Default = 10, Min = 1, Max = 25, Rounding = 0,
     Callback = function(Value) maxLeaps = Value end,
 })
 
