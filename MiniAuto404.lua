@@ -1,4 +1,4 @@
--- MINI AUTO 404 v3 (prueba aparte para John Doe)
+-- MINI AUTO 404 v4 (prueba aparte para John Doe)
 -- El juego marca el stun con el atributo "Stunned" y quien te pego con
 -- "RecentAttacker". Con eso ya no hacen falta animaciones ni distancias.
 local Players = game:GetService("Players")
@@ -6,7 +6,7 @@ local LocalPlayer = Players.LocalPlayer
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
-local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v3"})
+local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v4"})
 local Tab = Window:AddTab("John Doe", "skull")
 local box = Tab:AddLeftGroupbox("Auto 404 Error")
 local sourceBox = Tab:AddRightGroupbox("Stun sources")
@@ -16,13 +16,22 @@ local enabled = false
 local running, onlyListed, lastStun = false, true, false
 local button = nil
 
+local early, durationMatch = true, true
+local meleeRange, farRange = 10, 200
+local trackState = setmetatable({}, {__mode = "k"})
 local Order = {"shedletsky", "guest1337", "chance", "janedoe", "twotime"}
+-- IDs y duraciones de las habilidades que stunean
 local Sources = {
-    shedletsky = {name = "Shedletsky", enabled = true},
-    guest1337 = {name = "Guest 1337", enabled = true},
-    chance = {name = "Chance", enabled = true},
-    janedoe = {name = "Jane Doe", enabled = true},
-    twotime = {name = "Two Time", enabled = true},
+    shedletsky = {name = "Shedletsky", enabled = true,
+        ids = {"116618003477002", "129350172653792"}, ranges = {{0.95, 1.25}}},
+    guest1337 = {name = "Guest 1337", enabled = true,
+        ids = {"72722244508749", "87259391926321"}, ranges = {{0.85, 1.0}, {1.4, 1.55}}},
+    chance = {name = "Chance", enabled = true, far = true,
+        ids = {"76649505662612", "133491532453922", "90499469533503"}, ranges = {{0.8, 1.1}}},
+    janedoe = {name = "Jane Doe", enabled = true, needsDissonant = true,
+        ids = {"111918351126361", "139929602101552"}, ranges = {{0.9, 1.05}, {1.5, 1.6}}},
+    twotime = {name = "Two Time", enabled = true,
+        ids = {"100725497418533"}, ranges = {{1.1, 1.25}}},
 }
 
 local lastText, holdUntil = "", 0
@@ -145,6 +154,87 @@ local function pressOnStun(character)
     say("stunned, pressed, but 404 did not activate", 5)
 end
 
+------------------------------------------- antes de que te peguen
+local function matches(source, track)
+    local animation = track.Animation
+    local id = animation and animation.AnimationId or ""
+    for _, number in ipairs(source.ids) do
+        if id == "rbxassetid://" .. number then return true end
+    end
+    if durationMatch then
+        for _, range in ipairs(source.ranges) do
+            if track.Length >= range[1] and track.Length <= range[2] then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- devuelve el survivor que acaba de empezar un ataque contra ti
+local function incoming(character)
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local folder = workspace:FindFirstChild("Players")
+    local survivors = folder and folder:FindFirstChild("Survivors")
+    if not root or not survivors then return nil end
+
+    local found = nil
+
+    for _, model in ipairs(survivors:GetChildren()) do
+        local key = normalize(model.Name)
+        local source = nil
+        for _, id in ipairs(Order) do
+            if string.find(key, id, 1, true) then source = Sources[id] end
+        end
+
+        local part = model:FindFirstChild("HumanoidRootPart")
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+
+        -- con un objeto en la mano la animacion no es un ataque
+        local item = model:FindFirstChildOfClass("Tool")
+
+        if source and source.enabled and part and animator and not item
+            and humanoid.Health > 0
+            and (part.Position - root.Position).Magnitude
+                <= (source.far and farRange or meleeRange)
+            and (not source.needsDissonant or character:GetAttribute("Dissonant")) then
+            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                local priority = track.Priority
+                if not track.Looped and track.Length > 0
+                    and priority ~= Enum.AnimationPriority.Core
+                    and priority ~= Enum.AnimationPriority.Idle
+                    and priority ~= Enum.AnimationPriority.Movement then
+                    local seen = trackState[track]
+                    local position = track.TimePosition
+                    -- solo al principio de la animacion, y una sola vez
+                    if (not seen or position < seen - 0.1) and position < 0.35
+                        and matches(source, track) then
+                        found = source
+                    end
+                    trackState[track] = position
+                end
+            end
+        end
+    end
+
+    return found
+end
+
+local function pressEarly(character, source)
+    if not button then return say("404 button not found", 4) end
+
+    local before = character:GetAttribute("AbilityLastUsed")
+    press(button)
+    task.wait(0.2)
+
+    if character:GetAttribute("AbilityLastUsed") ~= before then
+        say("404 USED before " .. source.name .. " hit", 5)
+    else
+        say(source.name .. " attacked, 404 did not activate (cooldown?)", 4)
+    end
+end
+
 local function check()
     local character = LocalPlayer.Character
     if not isJohnDoe(character) then
@@ -157,6 +247,11 @@ local function check()
     end
 
     local stunned = character:GetAttribute("Stunned") == true
+
+    if early and not stunned then
+        local source = incoming(character)
+        if source then return pressEarly(character, source) end
+    end
 
     if stunned and not lastStun then
         lastStun = true
@@ -184,6 +279,30 @@ box:AddToggle("Auto404", {
             running = false
         end)
     end,
+})
+
+box:AddToggle("Early", {
+    Text = "Press before the hit",
+    Default = true,
+    Callback = function(Value) early = Value end,
+})
+
+box:AddSlider("MeleeRange", {
+    Text = "Ability range", Default = 10, Min = 3, Max = 30,
+    Rounding = 0, Suffix = " studs",
+    Callback = function(Value) meleeRange = Value end,
+})
+
+box:AddSlider("FarRange", {
+    Text = "Chance range", Default = 200, Min = 20, Max = 300,
+    Rounding = 0, Suffix = " studs",
+    Callback = function(Value) farRange = Value end,
+})
+
+box:AddToggle("DurationMatch", {
+    Text = "Match skins by duration",
+    Default = true,
+    Callback = function(Value) durationMatch = Value end,
 })
 
 box:AddToggle("OnlyListed", {
