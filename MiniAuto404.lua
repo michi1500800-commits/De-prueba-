@@ -1,4 +1,4 @@
--- MINI AUTO 404 v4 (prueba aparte para John Doe)
+-- MINI AUTO 404 v5 (prueba aparte para John Doe)
 -- El juego marca el stun con el atributo "Stunned" y quien te pego con
 -- "RecentAttacker". Con eso ya no hacen falta animaciones ni distancias.
 local Players = game:GetService("Players")
@@ -6,7 +6,7 @@ local LocalPlayer = Players.LocalPlayer
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
-local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v4"})
+local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v5"})
 local Tab = Window:AddTab("John Doe", "skull")
 local box = Tab:AddLeftGroupbox("Auto 404 Error")
 local sourceBox = Tab:AddRightGroupbox("Stun sources")
@@ -17,6 +17,10 @@ local running, onlyListed, lastStun = false, true, false
 local button = nil
 
 local early, durationMatch = true, true
+local logAnims = false
+local ignored = {}                 -- animaciones del cristal
+local lastJane, guestFirst = nil, nil
+local hadDissonant = false
 local meleeRange, farRange = 10, 200
 local trackState = setmetatable({}, {__mode = "k"})
 local Order = {"shedletsky", "guest1337", "chance", "janedoe", "twotime"}
@@ -28,7 +32,7 @@ local Sources = {
         ids = {"72722244508749", "87259391926321"}, ranges = {{0.85, 1.0}, {1.4, 1.55}}},
     chance = {name = "Chance", enabled = true, far = true,
         ids = {"76649505662612", "133491532453922", "90499469533503"}, ranges = {{0.8, 1.1}}},
-    janedoe = {name = "Jane Doe", enabled = true, needsDissonant = true,
+    janedoe = {name = "Jane Doe", enabled = true, exactOnly = true,
         ids = {"111918351126361", "139929602101552"}, ranges = {{0.9, 1.05}, {1.5, 1.6}}},
     twotime = {name = "Two Time", enabled = true,
         ids = {"100725497418533"}, ranges = {{1.1, 1.25}}},
@@ -161,7 +165,7 @@ local function matches(source, track)
     for _, number in ipairs(source.ids) do
         if id == "rbxassetid://" .. number then return true end
     end
-    if durationMatch then
+    if durationMatch and not source.exactOnly then
         for _, range in ipairs(source.ranges) do
             if track.Length >= range[1] and track.Length <= range[2] then
                 return true
@@ -197,8 +201,7 @@ local function incoming(character)
         if source and source.enabled and part and animator and not item
             and humanoid.Health > 0
             and (part.Position - root.Position).Magnitude
-                <= (source.far and farRange or meleeRange)
-            and (not source.needsDissonant or character:GetAttribute("Dissonant")) then
+                <= (source.far and farRange or meleeRange) then
             for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
                 local priority = track.Priority
                 if not track.Looped and track.Length > 0
@@ -208,9 +211,33 @@ local function incoming(character)
                     local seen = trackState[track]
                     local position = track.TimePosition
                     -- solo al principio de la animacion, y una sola vez
-                    if (not seen or position < seen - 0.1) and position < 0.35
-                        and matches(source, track) then
-                        found = source
+                    if (not seen or position < seen - 0.1) and position < 0.35 then
+                        local animation = track.Animation
+                        local id = animation and animation.AnimationId or "?"
+                        local now = os.clock()
+
+                        if logAnims then
+                            print(string.format("[Anim] %s %s %.2fs",
+                                source.name, id, track.Length))
+                        end
+
+                        if matches(source, track) and not ignored[id] then
+                            if source == Sources.guest1337 then
+                                -- 1a animacion = bloqueo, 2a distinta = parry
+                                if guestFirst and guestFirst.id ~= id
+                                    and now - guestFirst.time < 3 then
+                                    found = source
+                                    guestFirst = nil
+                                else
+                                    guestFirst = {id = id, time = now}
+                                end
+                            else
+                                if source == Sources.janedoe then
+                                    lastJane = {id = id, time = now}
+                                end
+                                found = source
+                            end
+                        end
                     end
                     trackState[track] = position
                 end
@@ -247,6 +274,15 @@ local function check()
     end
 
     local stunned = character:GetAttribute("Stunned") == true
+
+    -- el cristal te pone Dissonant: esa animacion ya no cuenta
+    local dissonant = character:GetAttribute("Dissonant") ~= nil
+    if dissonant and not hadDissonant and lastJane
+        and os.clock() - lastJane.time < 2.5 then
+        ignored[lastJane.id] = true
+        print("[Auto404] crystal animation ignored: " .. lastJane.id)
+    end
+    hadDissonant = dissonant
 
     if early and not stunned then
         local source = incoming(character)
@@ -303,6 +339,12 @@ box:AddToggle("DurationMatch", {
     Text = "Match skins by duration",
     Default = true,
     Callback = function(Value) durationMatch = Value end,
+})
+
+box:AddToggle("LogAnims", {
+    Text = "Log animations (console)",
+    Default = false,
+    Callback = function(Value) logAnims = Value end,
 })
 
 box:AddToggle("OnlyListed", {
