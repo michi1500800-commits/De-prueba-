@@ -1,4 +1,4 @@
--- MINI AUTO 404 v2 (prueba aparte para John Doe)
+-- MINI AUTO 404 v3 (prueba aparte para John Doe)
 -- El juego marca el stun con el atributo "Stunned" y quien te pego con
 -- "RecentAttacker". Con eso ya no hacen falta animaciones ni distancias.
 local Players = game:GetService("Players")
@@ -6,14 +6,14 @@ local LocalPlayer = Players.LocalPlayer
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
-local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v2"})
+local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v3"})
 local Tab = Window:AddTab("John Doe", "skull")
 local box = Tab:AddLeftGroupbox("Auto 404 Error")
 local sourceBox = Tab:AddRightGroupbox("Stun sources")
 local status = box:AddLabel("Status: off", true)
 
-local enabled, busy = false, false
-local connections = {}
+local enabled = false
+local running, onlyListed, lastStun = false, true, false
 local button = nil
 
 local Order = {"shedletsky", "guest1337", "chance", "janedoe", "twotime"}
@@ -25,7 +25,13 @@ local Sources = {
     twotime = {name = "Two Time", enabled = true},
 }
 
-local function say(text)
+local lastText, holdUntil = "", 0
+
+local function say(text, hold)
+    if not hold and os.clock() < holdUntil then return end
+    if hold then holdUntil = os.clock() + hold end
+    if text == lastText then return end
+    lastText = text
     print("[Auto404] " .. text)
     pcall(function() status:SetText("Status: " .. text) end)
 end
@@ -70,7 +76,7 @@ local function findButton()
             local text = (object:IsA("TextLabel") or object:IsA("TextButton"))
                 and normalize(object.Text) or ""
 
-            if name == "404error" or text == "404error" then
+            if string.find(name, "404", 1, true) or string.find(text, "404", 1, true) then
                 local found = object:IsA("GuiButton") and object
                     or object:FindFirstAncestorWhichIsA("GuiButton")
                     or object:FindFirstChildWhichIsA("GuiButton", true)
@@ -113,47 +119,52 @@ local function press(target)
     end)
 end
 
------------------------------------------------------------- stun
-local function onStunned(character)
-    if not enabled or busy or character:GetAttribute("Stunned") ~= true then return end
-    busy = true
+------------------------------------------------ igual que Raging Pace
+local function pressOnStun(character)
+    local attacker = tostring(character:GetAttribute("RecentAttacker"))
+    local source = attackerSource(attacker)
 
-    local ok, problem = pcall(function()
-        task.wait() -- deja que se actualice RecentAttacker
-        local attacker = tostring(character:GetAttribute("RecentAttacker"))
-        local source = attackerSource(attacker)
+    if onlyListed then
+        if not source then return say("stun by " .. attacker .. ": not in list", 4) end
+        if not source.enabled then return say(source.name .. " is turned off", 4) end
+    end
 
-        if not source then return say("stun by " .. attacker .. ": not in list") end
-        if not source.enabled then return say(source.name .. " is turned off") end
+    if not button then return say("stunned, but 404 button not found", 4) end
 
-        if not button or not button.Parent then
-            button = findButton()
+    local before = character:GetAttribute("AbilityLastUsed")
+
+    for _ = 1, 10 do
+        press(button)
+        task.wait(0.15)
+        if character:GetAttribute("AbilityLastUsed") ~= before then
+            return say("404 USED while stunned", 5)
         end
-        if not button then return say("404 Error button not found") end
+        if character:GetAttribute("Stunned") ~= true then break end
+    end
 
-        local before = character:GetAttribute("AbilityLastUsed")
-        say("stunned by " .. source.name .. ", pressing 404")
-
-        -- insiste mientras sigas stuneado, hasta que el juego lo registre
-        for _ = 1, 6 do
-            press(button)
-            task.wait(0.2)
-            if character:GetAttribute("AbilityLastUsed") ~= before then
-                return say("404 USED after " .. source.name)
-            end
-            if character:GetAttribute("Stunned") ~= true then break end
-        end
-
-        say("pressed, but the game did not use 404 (cooldown?)")
-    end)
-
-    if not ok then say("error: " .. tostring(problem)) end
-    busy = false
+    say("stunned, pressed, but 404 did not activate", 5)
 end
 
-local function disconnect()
-    for _, connection in ipairs(connections) do connection:Disconnect() end
-    table.clear(connections)
+local function check()
+    local character = LocalPlayer.Character
+    if not isJohnDoe(character) then
+        lastStun = false
+        return say("you are not John Doe in a match")
+    end
+
+    if not button or not button.Parent then
+        button = findButton()
+    end
+
+    local stunned = character:GetAttribute("Stunned") == true
+
+    if stunned and not lastStun then
+        lastStun = true
+        pressOnStun(character)
+    else
+        lastStun = stunned
+        say(button and "ready, waiting for a stun" or "404 button not found")
+    end
 end
 
 box:AddToggle("Auto404", {
@@ -161,36 +172,32 @@ box:AddToggle("Auto404", {
     Default = false,
     Callback = function(Value)
         enabled = Value
-        disconnect()
-        if not Value then return say("off") end
-
-        local watched = nil
-
-        local function watch()
-            local character = LocalPlayer.Character
-            if not isJohnDoe(character) then
-                return say("you are not John Doe in a match")
-            end
-            if character == watched then return end
-            watched = character
-            button = nil
-            table.insert(connections,
-                character:GetAttributeChangedSignal("Stunned"):Connect(function()
-                    task.spawn(onStunned, character)
-                end))
-            say("ready, waiting for a stun")
-        end
-
-        local running = true
-        table.insert(connections, {Disconnect = function() running = false end})
+        if not Value then return say("off", 0.1) end
+        if running then return end
+        running = true
         task.spawn(function()
-            while running do
-                pcall(watch)
-                task.wait(0.5)
+            while enabled do
+                local ok, problem = pcall(check)
+                if not ok then say("error: " .. tostring(problem), 3) end
+                task.wait(0.05)
             end
+            running = false
         end)
     end,
 })
+
+box:AddToggle("OnlyListed", {
+    Text = "Only listed survivors",
+    Default = true,
+    Callback = function(Value) onlyListed = Value end,
+})
+
+box:AddButton("Test 404 button (no stun)", function()
+    button = button and button.Parent and button or findButton()
+    if not button then return say("404 button not found", 4) end
+    say("test: pressing " .. button.Name, 4)
+    press(button)
+end)
 
 for _, id in ipairs(Order) do
     local source = Sources[id]
@@ -201,4 +208,4 @@ for _, id in ipairs(Order) do
     })
 end
 
-pcall(function() Library:OnUnload(disconnect) end)
+pcall(function() Library:OnUnload(function() enabled = false end) end)
