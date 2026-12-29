@@ -1,4 +1,4 @@
--- MINI AUTO 404 v6 (prueba aparte para John Doe)
+-- MINI AUTO 404 v7 (prueba aparte para John Doe)
 -- El juego marca el stun con el atributo "Stunned" y quien te pego con
 -- "RecentAttacker". Con eso ya no hacen falta animaciones ni distancias.
 local Players = game:GetService("Players")
@@ -6,7 +6,7 @@ local LocalPlayer = Players.LocalPlayer
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
-local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v6"})
+local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v7"})
 local Tab = Window:AddTab("John Doe", "skull")
 local box = Tab:AddLeftGroupbox("Auto 404 Error")
 local sourceBox = Tab:AddRightGroupbox("Stun sources")
@@ -18,22 +18,20 @@ local button = nil
 
 local early, durationMatch = true, true
 local logAnims = false
-local ignored = {}                 -- animaciones del cristal
-local lastJane, guestFirst = nil, nil
-local hadDissonant = false
 local meleeRange, farRange = 10, 200
 local trackState = setmetatable({}, {__mode = "k"})
 local Order = {"shedletsky", "guest1337", "chance", "janedoe", "twotime"}
 -- IDs y duraciones de las habilidades que stunean
 local Sources = {
     shedletsky = {name = "Shedletsky", enabled = true,
-        ids = {"116618003477002", "129350172653792"}, ranges = {{0.95, 1.25}}},
+        ids = {"116618003477002", "129350172653792", "120960166545157"}, ranges = {{0.95, 1.25}}},
     guest1337 = {name = "Guest 1337", enabled = true,
-        ids = {"72722244508749", "87259391926321"}, ranges = {{0.85, 1.0}, {1.4, 1.55}}},
+        exactOnly = true,
+        ids = {"87259391926321"}, ranges = {}},
     chance = {name = "Chance", enabled = true, far = true,
         ids = {"76649505662612", "133491532453922", "90499469533503"}, ranges = {{0.8, 1.1}}},
     janedoe = {name = "Jane Doe", enabled = true, exactOnly = true,
-        ids = {"111918351126361", "139929602101552"}, ranges = {{0.9, 1.05}, {1.5, 1.6}}},
+        ids = {"111918351126361"}, ranges = {{0.9, 1.05}, {1.5, 1.6}}},
     twotime = {name = "Two Time", enabled = true,
         ids = {"100725497418533"}, ranges = {{1.1, 1.25}}},
 }
@@ -214,29 +212,14 @@ local function incoming(character)
                     if (not seen or position < seen - 0.1) and position < 0.35 then
                         local animation = track.Animation
                         local id = animation and animation.AnimationId or "?"
-                        local now = os.clock()
 
                         if logAnims then
                             print(string.format("[Anim] %s %s %.2fs",
                                 source.name, id, track.Length))
                         end
 
-                        if matches(source, track) and not ignored[id] then
-                            if source == Sources.guest1337 then
-                                -- 1a animacion = bloqueo, 2a distinta = parry
-                                if guestFirst and guestFirst.id ~= id
-                                    and now - guestFirst.time < 3 then
-                                    found = source
-                                    guestFirst = nil
-                                else
-                                    guestFirst = {id = id, time = now}
-                                end
-                            else
-                                if source == Sources.janedoe then
-                                    lastJane = {id = id, time = now}
-                                end
-                                found = source
-                            end
+                        if matches(source, track) then
+                            found = source
                         end
                     end
                     trackState[track] = position
@@ -252,14 +235,16 @@ local function pressEarly(character, source)
     if not button then return say("404 button not found", 4) end
 
     local before = character:GetAttribute("AbilityLastUsed")
-    press(button)
-    task.wait(0.2)
-
-    if character:GetAttribute("AbilityLastUsed") ~= before then
-        say("404 USED before " .. source.name .. " hit", 5)
-    else
-        say(source.name .. " attacked, 404 did not activate (cooldown?)", 4)
+    for _ = 1, 5 do
+        press(button)
+        task.wait(0.12)
+        if character:GetAttribute("AbilityLastUsed") ~= before then
+            return say("404 USED before " .. source.name .. " hit", 5)
+        end
+        if character:GetAttribute("Stunned") == true then break end
     end
+
+    say(source.name .. " attacked, 404 did not activate (cooldown?)", 4)
 end
 
 local function check()
@@ -274,15 +259,6 @@ local function check()
     end
 
     local stunned = character:GetAttribute("Stunned") == true
-
-    -- el cristal te pone Dissonant: esa animacion ya no cuenta
-    local dissonant = character:GetAttribute("Dissonant") ~= nil
-    if dissonant and not hadDissonant and lastJane
-        and os.clock() - lastJane.time < 2.5 then
-        ignored[lastJane.id] = true
-        print("[Auto404] crystal animation ignored: " .. lastJane.id)
-    end
-    hadDissonant = dissonant
 
     if early and not stunned then
         local source = incoming(character)
