@@ -1,4 +1,4 @@
--- MINI AUTO 404 v5 (prueba aparte para John Doe)
+-- MINI AUTO 404 v6 (prueba aparte para John Doe)
 -- El juego marca el stun con el atributo "Stunned" y quien te pego con
 -- "RecentAttacker". Con eso ya no hacen falta animaciones ni distancias.
 local Players = game:GetService("Players")
@@ -6,7 +6,7 @@ local LocalPlayer = Players.LocalPlayer
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
-local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v5"})
+local Window = Library:CreateWindow({Title = "Mini Auto 404", Footer = "v6"})
 local Tab = Window:AddTab("John Doe", "skull")
 local box = Tab:AddLeftGroupbox("Auto 404 Error")
 local sourceBox = Tab:AddRightGroupbox("Stun sources")
@@ -341,12 +341,6 @@ box:AddToggle("DurationMatch", {
     Callback = function(Value) durationMatch = Value end,
 })
 
-box:AddToggle("LogAnims", {
-    Text = "Log animations (console)",
-    Default = false,
-    Callback = function(Value) logAnims = Value end,
-})
-
 box:AddToggle("OnlyListed", {
     Text = "Only listed survivors",
     Default = true,
@@ -359,6 +353,12 @@ box:AddButton("Test 404 button (no stun)", function()
     say("test: pressing " .. button.Name, 4)
     press(button)
 end)
+
+sourceBox:AddToggle("LogAnims", {
+    Text = "Log animations (console)",
+    Default = false,
+    Callback = function(Value) logAnims = Value end,
+})
 
 for _, id in ipairs(Order) do
     local source = Sources[id]
