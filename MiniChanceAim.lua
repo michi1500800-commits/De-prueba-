@@ -7,7 +7,8 @@
 --   * sin temblor: AutoRotate apagado y sin velocidad angular
 --   * snap final: en los ultimos milisegundos apunta a la posicion mas fresca
 --   * Skin Scanner interno (aprende el ID de cada skin de Chance)
--- Todo lo demas (largo minimo/maximo, rangos) va fijo en el codigo.
+-- Todo se ajusta con sliders, menos el largo minimo/maximo del Skin Scanner
+-- (esos van fijos en el codigo).
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -21,9 +22,9 @@ local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 -- VALORES FIJOS (no son opciones)
 --==================================================
 
-local MAX_RANGE = 90          -- studs: limite del Aimlock
-local MIN_LENGTH = 0.8        -- largo minimo de una animacion de disparo
-local MAX_LENGTH = 1.1        -- largo maximo de una animacion de disparo
+local MAX_RANGE = 90          -- studs: limite del Aimlock (slider)
+local MIN_LENGTH = 0.8        -- largo minimo de una animacion de disparo (fijo)
+local MAX_LENGTH = 1.1        -- largo maximo de una animacion de disparo (fijo)
 local EXTRA_TIME = 0.15       -- se sigue apuntando un poco despues de la animacion
 local SNAP_WINDOW = 0.15      -- ultimos segundos antes del disparo: snap fresco
 local MAX_LEAD = 0.6          -- maximo que se predice hacia adelante (s)
@@ -32,6 +33,8 @@ local CLOSE_FULL_PREDICT = 33 -- a partir de aqui se predice completo
 local MIN_SPEED = 3           -- por debajo de esto se considera quieto
 local HISTORY_TIME = 0.24     -- ventana para medir la velocidad
 local DEFAULT_LENGTH = 1.0    -- si el largo tarda en cargar
+local predictionOn = true
+local snapOn = true
 
 local DATA_FILE = "NightfallChanceAim.json"
 
@@ -278,15 +281,19 @@ local function aimPoint(root, target, now)
     local distance = (target.Position - root.Position).Magnitude
     local remaining = math.max(0, lockStart + lockLength - now)
     local ping = LocalPlayer:GetNetworkPing()
-    local snapping = remaining <= SNAP_WINDOW
+    local snapping = snapOn and remaining <= SNAP_WINDOW
+
+    if not predictionOn then
+        return target.Position
+    end
 
     -- snap final: solo se compensa el ping con la posicion mas fresca
     local lead = snapping and ping or (remaining + ping)
     lead = math.min(lead, MAX_LEAD)
 
     -- de cerca casi no se predice (ahi se pasaba de largo)
-    local scale = math.clamp(
-        (distance - CLOSE_NO_PREDICT) / (CLOSE_FULL_PREDICT - CLOSE_NO_PREDICT), 0, 1)
+    local span = math.max(CLOSE_FULL_PREDICT - CLOSE_NO_PREDICT, 1)
+    local scale = math.clamp((distance - CLOSE_NO_PREDICT) / span, 0, 1)
 
     return target.Position + velocityOf(target) * lead * scale
 end
@@ -456,6 +463,77 @@ Box:AddToggle("ChanceAimlock", {
 
         say("waiting for One Shot")
     end,
+})
+
+local TargetBox = Tab:AddRightGroupbox("Targeting")
+local PredictBox = Tab:AddRightGroupbox("Prediction")
+local TimingBox = Tab:AddLeftGroupbox("Timing")
+
+TargetBox:AddSlider("CA_MaxRange", {
+    Text = "Max Range", Default = MAX_RANGE, Min = 20, Max = 150,
+    Rounding = 0, Suffix = " studs",
+    Tooltip = "Killers farther than this are ignored.",
+    Callback = function(Value) MAX_RANGE = Value end,
+})
+
+PredictBox:AddToggle("CA_Prediction", {
+    Text = "Prediction", Default = true,
+    Tooltip = "Leads the shot using the killer's smoothed speed.",
+    Callback = function(Value) predictionOn = Value end,
+})
+
+PredictBox:AddSlider("CA_MaxLead", {
+    Text = "Max Lead", Default = MAX_LEAD, Min = 0.1, Max = 1.5,
+    Rounding = 2, Suffix = " s",
+    Tooltip = "Most time ahead that is predicted.",
+    Callback = function(Value) MAX_LEAD = Value end,
+})
+
+PredictBox:AddSlider("CA_CloseNoPredict", {
+    Text = "No Prediction Under", Default = CLOSE_NO_PREDICT, Min = 0, Max = 40,
+    Rounding = 0, Suffix = " studs",
+    Tooltip = "Closer than this it aims at where the killer is.",
+    Callback = function(Value) CLOSE_NO_PREDICT = Value end,
+})
+
+PredictBox:AddSlider("CA_CloseFullPredict", {
+    Text = "Full Prediction Over", Default = CLOSE_FULL_PREDICT, Min = 5, Max = 80,
+    Rounding = 0, Suffix = " studs",
+    Tooltip = "From this distance on the prediction is complete.",
+    Callback = function(Value) CLOSE_FULL_PREDICT = Value end,
+})
+
+PredictBox:AddSlider("CA_MinSpeed", {
+    Text = "Min Killer Speed", Default = MIN_SPEED, Min = 0, Max = 20,
+    Rounding = 1, Suffix = " studs/s",
+    Tooltip = "Slower than this the killer counts as standing still.",
+    Callback = function(Value) MIN_SPEED = Value end,
+})
+
+PredictBox:AddSlider("CA_HistoryTime", {
+    Text = "Speed Window", Default = HISTORY_TIME, Min = 0.1, Max = 0.6,
+    Rounding = 2, Suffix = " s",
+    Tooltip = "How much recent movement is used to measure speed.",
+    Callback = function(Value) HISTORY_TIME = Value end,
+})
+
+TimingBox:AddToggle("CA_Snap", {
+    Text = "Final Snap", Default = true,
+    Tooltip = "In the last moments before the shot it re-aims with the freshest position.",
+    Callback = function(Value) snapOn = Value end,
+})
+
+TimingBox:AddSlider("CA_SnapWindow", {
+    Text = "Snap Window", Default = SNAP_WINDOW, Min = 0.03, Max = 0.4,
+    Rounding = 2, Suffix = " s",
+    Callback = function(Value) SNAP_WINDOW = Value end,
+})
+
+TimingBox:AddSlider("CA_ExtraTime", {
+    Text = "Extra Time", Default = EXTRA_TIME, Min = 0, Max = 0.6,
+    Rounding = 2, Suffix = " s",
+    Tooltip = "How long it keeps aiming after the animation ends.",
+    Callback = function(Value) EXTRA_TIME = Value end,
 })
 
 pcall(function()
