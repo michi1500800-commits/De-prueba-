@@ -5,8 +5,13 @@
 --   * si el juego borra el resaltado, se vuelve a crear
 --   * circulo opcional con el radio de activacion (el real no se conoce:
 --     se ajusta con el slider)
--- Los nombres exactos de los modelos no estan confirmados: el boton
--- "Print tracked plants" escribe en la consola lo que encontro.
+-- Los nombres exactos de los modelos no estan confirmados, asi que:
+--   * la lista de palabras es amplia
+--   * "New Only" (activado) solo marca lo que aparece DESPUES de activar el
+--     ESP, para no marcar las plantas decorativas del mapa: activalo al
+--     empezar la ronda
+--   * "Discover" anota todo lo nuevo que aparece en el mapa, para sacar
+--     el nombre real de las plantas
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -21,13 +26,17 @@ local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 --==================================================
 
 -- palabras (en minusculas) que identifican una planta de Azure
-local Keywords = {"seeker", "stigmat", "azureplant", "azure_plant"}
+local Keywords = {
+    "seeker", "stigmat", "azure", "plant", "bloom", "bulb", "vine",
+    "flower", "sprout", "thorn", "petal", "bud", "tentacle",
+}
 
 -- nombres que NO son plantas de Azure (ej: LightBulb)
 local Exclude = {"light", "lamp", "neon", "ceiling", "street", "effectrange"}
 
 local Settings = {
     Enabled = false,
+    NewOnly = true,
     Highlight = true,
     ShowDistance = true,
     ShowRange = false,
@@ -319,7 +328,10 @@ local function setEnabled(value)
 
     local mine = generation
 
-    index()
+    if not Settings.NewOnly then
+        index()
+    end
+
     connection = Workspace.DescendantAdded:Connect(consider)
 
     task.spawn(function()
@@ -328,6 +340,71 @@ local function setEnabled(value)
             task.wait(0.4)
         end
     end)
+end
+
+--==================================================
+-- DISCOVER: anota lo nuevo que aparece en el mapa
+--==================================================
+
+local discovering = false
+local discovered = {}      -- nombre -> {class, path, count}
+local discoveredOrder = {}
+local discoverConnection
+
+local IgnoredNames = {
+    Part = true, MeshPart = true, Model = true, Handle = true,
+    Camera = true, Terrain = true, HumanoidRootPart = true,
+}
+
+local function discover(object)
+    if not validType(object) or IgnoredNames[object.Name]
+        or inCharacters(object) then
+        return
+    end
+
+    local entry = discovered[object.Name]
+
+    if entry then
+        entry.count = entry.count + 1
+        return
+    end
+
+    discovered[object.Name] = {
+        class = object.ClassName,
+        path = object:GetFullName(),
+        count = 1,
+    }
+    discoveredOrder[#discoveredOrder + 1] = object.Name
+end
+
+local function printDiscovered()
+    local lines = {"===== AZURE ESP: NEW OBJECTS ====="}
+
+    for i, name in ipairs(discoveredOrder) do
+        if i > 150 then
+            lines[#lines + 1] = "... (" .. (#discoveredOrder - 150) .. " more)"
+            break
+        end
+
+        local entry = discovered[name]
+        lines[#lines + 1] = string.format("%s | %s | x%d | %s",
+            name, entry.class, entry.count, entry.path)
+    end
+
+    lines[#lines + 1] = "===== END ====="
+
+    local text = table.concat(lines, "\n")
+    print(text)
+
+    pcall(function()
+        setclipboard(text)
+    end)
+
+    Library:Notify({
+        Title = "Azure ESP",
+        Description = #discoveredOrder .. " names saved (console + clipboard).",
+        Time = 3,
+    })
 end
 
 --==================================================
@@ -344,6 +421,13 @@ Box:AddToggle("AzureESP", {
     Tooltip = "Marks Azure's plants (Seeker Bulb, Stigmatize).",
     Default = false,
     Callback = setEnabled,
+})
+
+Box:AddToggle("AzureNewOnly", {
+    Text = "New Only",
+    Default = true,
+    Tooltip = "Only marks objects that appear AFTER the ESP is on (skips map decoration). Turn the ESP on at the start of the round.",
+    Callback = function(Value) Settings.NewOnly = Value end,
 })
 
 Box:AddToggle("AzureShowRange", {
@@ -379,6 +463,39 @@ Box:AddButton({
     end,
 })
 
+local DiscoverBox = Tab:AddLeftGroupbox("Discover")
+
+DiscoverBox:AddToggle("AzureDiscover", {
+    Text = "Discover New Objects",
+    Default = false,
+    Tooltip = "Records the name of every new object that appears in the map. Turn it on before Azure places plants.",
+    Callback = function(Value)
+        discovering = Value
+
+        if discoverConnection then
+            discoverConnection:Disconnect()
+            discoverConnection = nil
+        end
+
+        if Value then
+            discoverConnection = Workspace.DescendantAdded:Connect(discover)
+        end
+    end,
+})
+
+DiscoverBox:AddButton({
+    Text = "Print / copy discovered",
+    Func = printDiscovered,
+})
+
+DiscoverBox:AddButton({
+    Text = "Clear discovered",
+    Func = function()
+        discovered = {}
+        discoveredOrder = {}
+    end,
+})
+
 Style:AddToggle("AzureHighlight", {
     Text = "Body Highlight", Default = true,
     Callback = function(Value) Settings.Highlight = Value end,
@@ -406,5 +523,9 @@ pcall(function()
         Settings.Enabled = false
         generation = generation + 1
         stop()
+
+        if discoverConnection then
+            discoverConnection:Disconnect()
+        end
     end)
 end)
