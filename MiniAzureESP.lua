@@ -351,44 +351,60 @@ local discovered = {}      -- nombre -> {class, path, count}
 local discoveredOrder = {}
 local discoverConnection
 
-local IgnoredNames = {
-    Part = true, MeshPart = true, Model = true, Handle = true,
-    Camera = true, Terrain = true, HumanoidRootPart = true,
+-- solo se descarta lo que no sirve para identificar plantas
+local NoiseClasses = {
+    Attachment = true, Weld = true, WeldConstraint = true, Motor6D = true,
+    Camera = true, Terrain = true,
 }
 
+local totalSeen, inCharacterCount, noiseCount = 0, 0, 0
+
 local function discover(object)
-    if not validType(object) or IgnoredNames[object.Name]
-        or inCharacters(object) then
+    totalSeen = totalSeen + 1
+
+    if NoiseClasses[object.ClassName] then
+        noiseCount = noiseCount + 1
         return
     end
 
-    local entry = discovered[object.Name]
+    if inCharacters(object) then
+        inCharacterCount = inCharacterCount + 1
+        return
+    end
+
+    local key = object.Name .. "|" .. object.ClassName
+    local entry = discovered[key]
 
     if entry then
         entry.count = entry.count + 1
         return
     end
 
-    discovered[object.Name] = {
+    discovered[key] = {
+        name = object.Name,
         class = object.ClassName,
         path = object:GetFullName(),
         count = 1,
     }
-    discoveredOrder[#discoveredOrder + 1] = object.Name
+    discoveredOrder[#discoveredOrder + 1] = key
 end
 
 local function printDiscovered()
-    local lines = {"===== AZURE ESP: NEW OBJECTS ====="}
+    local lines = {
+        "===== AZURE ESP: NEW OBJECTS =====",
+        string.format("seen: %d | in characters: %d | noise: %d | listed: %d",
+            totalSeen, inCharacterCount, noiseCount, #discoveredOrder),
+    }
 
-    for i, name in ipairs(discoveredOrder) do
-        if i > 150 then
-            lines[#lines + 1] = "... (" .. (#discoveredOrder - 150) .. " more)"
+    for i, key in ipairs(discoveredOrder) do
+        if i > 200 then
+            lines[#lines + 1] = "... (" .. (#discoveredOrder - 200) .. " more)"
             break
         end
 
-        local entry = discovered[name]
+        local entry = discovered[key]
         lines[#lines + 1] = string.format("%s | %s | x%d | %s",
-            name, entry.class, entry.count, entry.path)
+            entry.name, entry.class, entry.count, entry.path)
     end
 
     lines[#lines + 1] = "===== END ====="
@@ -478,7 +494,7 @@ DiscoverBox:AddToggle("AzureDiscover", {
         end
 
         if Value then
-            discoverConnection = Workspace.DescendantAdded:Connect(discover)
+            discoverConnection = game.DescendantAdded:Connect(discover)
         end
     end,
 })
@@ -493,6 +509,7 @@ DiscoverBox:AddButton({
     Func = function()
         discovered = {}
         discoveredOrder = {}
+        totalSeen, inCharacterCount, noiseCount = 0, 0, 0
     end,
 })
 
